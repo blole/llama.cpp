@@ -1,0 +1,11 @@
+# what shadow has on top of upstream's master, merged in this order
+# branch <name of a branch in this fork>  |  pr <number of an upstream pull request>
+branch rpc-supports-op-buft            # upstream PR 35679
+pr     35331                           # rpc : cut subgraph boundary recursion (the RPC protocol becomes v13, so both ends need this build)
+pr     33767                           # context : no pipeline parallelism for the MTP draft context (saves memory with a layer split)
+branch cuda-internal-allreduce-pascal
+branch cuda-allreduce-exact-small      # the internal AllReduce rounds only large tensors (to BF16), like NCCL
+branch moe-cache-sm-tensor
+branch moe-cache-stage-split           # upstream PRs 32066 (LLAMA_MOE_STAGE=1, or all) and 33283 (--moe-cache-split), adapted; contains moe-cache-sm-tensor
+branch dflash2-sm-tensor               # upstream PR 35579 (DFlash2 drafts with -sm tensor), resolved against moe-cache-sm-tensor, which it contains
+branch server-otel-traces              # OpenTelemetry traces of requests and model loads (blole/thicket#525)
