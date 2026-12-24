@@ -431,10 +431,11 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                       __func__, p->copy_chunk_bytes, GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN);
         p->copy_chunk_bytes = GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN;
     }
-    // Default 1: BF16 round-trip is always on for F32 inputs (any non-zero
-    // ne).  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable, or to a larger
-    // byte threshold to opt out for small tensors.
-    p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
+    // Default 128 KiB: like with NCCL and 2 devices, tensors of at least 32768
+    // F32 values take the BF16 round-trip, smaller ones (e.g. those of
+    // generation) stay exact.  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable the
+    // round-trip, or to 1 to use it for all sizes.
+    p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 32768*sizeof(float));
     for (size_t i = 0; i < n_devices; ++i) {
         p->devices[i] = devices[i];
     }
