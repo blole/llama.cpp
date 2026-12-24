@@ -114,6 +114,11 @@ extern "C" {
     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
     GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
 
+    // copy n matrices of src, from matrix i_src on, to dst, from matrix i_dst on, each device copies its slice
+    // returns false if the devices have different slices of src and dst
+    GGML_API bool ggml_backend_meta_copy_matrices_async(ggml_backend_t meta_backend,
+            const struct ggml_tensor * src, int64_t i_src, struct ggml_tensor * dst, int64_t i_dst, int64_t n);
+
     //
     // Backend (stream)
     //
