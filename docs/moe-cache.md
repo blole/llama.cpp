@@ -6,13 +6,16 @@ The experts can also be in a CPU buffer that is not host memory, for example a b
 
 | Argument | |
 |---|---|
-| `--moe-cache-mib N` | cache size in MiB, split among the GPUs like the layers (default: 0, disabled) |
+| `--moe-cache-mib N` | cache size in MiB, split among the GPUs by `--moe-cache-split`, `--tensor-split`, or free memory (default: 0, disabled) |
+| `--moe-cache-split N0,N1,...` | proportion of the cache allocated on each GPU, independent of `--tensor-split` (default: follow `--tensor-split` or free memory) |
 | `--moe-cache-cpu-share F` | share of the cache misses computed on the CPU from the host experts instead of uploaded, once the cache is full (default: 0) |
 | `--moe-cache-fit` | pick the arguments that are not given, see [Picking the arguments](#picking-the-arguments) |
 
 With the CUDA backend and host experts that are loaded into pinned memory (`-lm none`, `-lm mlock`, `-lm dio`), batches of up to 8 tokens look up the cache and copy the missing experts on the device, within the graph, without a round trip to the host per layer. With a CPU share, the device picks the misses left to the CPU and passes them to the host from within the graph; the CPU computes them while the device computes the other experts. This needs all the cached layers on one device and threads (`-t`, `-tb`) that leave at least 2 CPUs free. When other programs use all the CPUs it is much slower than the lookup on the host. This is not used with mmap'd experts, also when they are pinned in place; `LLAMA_MOE_CACHE_IN_GRAPH=0` turns it off.
 
 The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU computes a share `F` of the misses while the device computes the hits and uploads the other misses into the cache. This is faster when the CPU reads the host experts faster than the device can upload them, for example with fast RAM, a PCIe 4 link or experts that are not in pinned memory. The host experts are pinned with `-lm none`, `-lm mlock` and `-lm dio`, unless `--no-host`. With the default `-lm auto` they are mmap'd, and with CUDA on Windows the cache pins the experts it caches in place, without a second copy, up to half of the RAM minus 4 GiB (divided among the GPUs in use). `-lm mmap`, `--no-host` or `GGML_CUDA_REGISTER_HOST=0` keeps them pageable. The device uploads pinned experts at the full speed of the link, so the CPU share often does not help then. Until the cache is full every miss is uploaded, so the cache fills as fast as without the CPU share. The best share depends on the machine, the model and the cache size.
+
+With `--split-mode tensor`, the GPUs share one cache and each holds its slice of every cached expert, split like the weights of the model. A miss uploads to each GPU only its slice, and so do the large batches. `--moe-cache-mib` is the total for all the GPUs. In this mode the cache does not use the compute buffers, mmap'd experts are not read with direct I/O, the CPU share uses the lookup on the host, and `--moe-cache-fit` is not supported. Expert biases (gpt-oss) stay on the GPUs, and the cache then needs `min(32*n_expert_used, n_expert)` slots in each group of layers, or the context creation fails.
 
 ## Models larger than the RAM
 
