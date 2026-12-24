@@ -1392,8 +1392,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         ggml_backend_buffer_type_t buft = nullptr;
 
+        // with a tensor split, the expert biases stay on the devices: they are added to the output of experts that is split among them
+        const std::string bias_suffix = "_exps.bias";
+        const std::string name_str    = tn.str();
+        const bool split_bias = buft_list != nullptr && !buft_list->empty() && ggml_backend_dev_type(buft_list->front().first) == GGML_BACKEND_DEVICE_TYPE_META &&
+            name_str.size() > bias_suffix.size() && name_str.compare(name_str.size() - bias_suffix.size(), bias_suffix.size(), bias_suffix) == 0;
+
         // check overrides
-        if (tensor_buft_overrides) {
+        if (tensor_buft_overrides && !split_bias) {
             std::string tensor_name = tn.str();
             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
                 std::regex pattern(overrides->pattern);

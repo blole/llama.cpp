@@ -282,10 +282,19 @@ static bool host_experts_test(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_DEEPSEEK2:
         case LLM_ARCH_INKLING2_LOOP:
+        case LLM_ARCH_QWEN3MOE: // supports a tensor split
+        case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_OPENAI_MOE: // has expert biases
             return true;
         default:
             return false;
     }
+}
+
+// size of the experts of the arch relative to the 288 KiB experts that the sizes of the MoE cache are chosen for
+static size_t host_experts_scale(const llm_arch arch) {
+    return arch == LLM_ARCH_QWEN3MOE || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_OPENAI_MOE ? 4 : 1;
 }
 
 // writes arch-resolved GGUF keys into the fixture context, the test-side equivalent of llama_model_saver
@@ -1643,6 +1652,15 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 if (devices_meta.size() > 1) {
                     dev_configs.emplace_back(devices_meta, "MoE cache, layer split", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 1536*1024*devices_meta.size());
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                    // one cache, each GPU has a slice of every cached expert
+                    dev_configs.emplace_back(devices_meta, "Host experts, tensor split", LLAMA_SPLIT_MODE_TENSOR, host_experts_overrides);
+                    max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                    dev_configs.emplace_back(devices_meta, "MoE cache, tensor split", LLAMA_SPLIT_MODE_TENSOR, host_experts_overrides, 1536*1024);
+                    max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                    dev_configs.emplace_back(devices_meta, "MoE cache, tensor split, non-host", LLAMA_SPLIT_MODE_TENSOR, non_host_experts_overrides, 1536*1024);
+                    max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                    dev_configs.emplace_back(devices_meta, "MoE cache, tensor split, CPU share", LLAMA_SPLIT_MODE_TENSOR, host_experts_overrides, 2304*1024, 0.5f);
+                    max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 }
             }
         }
@@ -1703,6 +1721,15 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 if (dc.experts && (!moe || !host_experts_test(arch))) {
                     continue;
                 }
+                // small ubatches that do not read the cache run the host experts on the CPU, which does not work with split biases:
+                // the cache must hold the experts of every small ubatch
+                size_t moe_cache_size = dc.moe_cache_size*host_experts_scale(arch);
+                if (dc.experts && arch == LLM_ARCH_OPENAI_MOE && dc.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+                    if (dc.moe_cache_size == 0) {
+                        continue;
+                    }
+                    moe_cache_size *= 256;
+                }
                 const llama_model_tensor_buft_override * overrides = dc.experts;
 
                 // print test config first; should anything fail during model loading or inference, at least we know which test case caused it
@@ -1718,7 +1745,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 char mixed_str[12] = {0};
 
                 bool skip = !arch_supported(arch) || (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.empty()) ||
-                    (dc.experts == non_host_experts_overrides && !supports_moe_cache(dc.devs[0]));
+                    (dc.experts == non_host_experts_overrides && (!supports_moe_cache(dc.devs[0]) || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_OPENAI_MOE));
                 bool test_executed = false;
                 bool test_ok = true;
                 if (!skip) {
@@ -1728,7 +1755,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
-                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
+                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, moe_cache_size, dc.moe_cache_cpu_share);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
@@ -1816,7 +1843,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         GGML_ASSERT(file != nullptr);
 
                         {
-                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
+                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, moe_cache_size, dc.moe_cache_cpu_share);
                             const std::vector<float> logits_roundtrip = get_logits(
                                 model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode);
                             status_roundtrip = "\033[1;32mOK\033[0m";
