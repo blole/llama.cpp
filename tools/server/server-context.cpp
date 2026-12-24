@@ -416,6 +416,9 @@ struct server_slot {
     // state
     slot_state state = SLOT_STATE_IDLE;
 
+    // spans of the current task, if traces are on
+    server_trace_request trace;
+
     server_prompt prompt;
 
     // the slot waits for the task of another slot to process the start of the prompt, then copies it
@@ -785,6 +788,8 @@ struct server_slot {
 
             t_last_used = ggml_time_us();
 
+            trace_end();
+
             state = SLOT_STATE_IDLE;
 
             // do not keep context of the child slots - the parent's context is enough
@@ -804,6 +809,81 @@ struct server_slot {
 
             callback_on_release(id);
         }
+    }
+
+    // whether the end of tokens is (from) a start tag of the reasoning, or no end tag has followed it
+    bool trace_is_thinking() const {
+        const auto & start = task->params.sampling.reasoning_budget_start;
+        const auto & ends  = task->params.sampling.reasoning_budget_end;
+        if (start.empty() || !trace.active()) {
+            return false;
+        }
+        // the template has put the tag, if any, in the last few tokens
+        const auto tokens = task->tokens.get_text_tokens();
+        const auto first  = tokens.end() - std::min<size_t>(tokens.size(), 16);
+        const auto it     = std::find_end(first, tokens.end(), start.begin(), start.end());
+        return it != tokens.end() && std::none_of(ends.begin(), ends.end(), [&](const llama_tokens & end) {
+            return std::search(it, tokens.end(), end.begin(), end.end()) != tokens.end();
+        });
+    }
+
+    // after each generated token: the reasoning is a phase of its own
+    void trace_token() {
+        if (!trace.active()) {
+            return;
+        }
+        trace.progress(stats.n_gen);
+        const auto ends_with = [&](const llama_tokens & tag) {
+            // generated.tokens has a token for each byte of the text, null but at the start of a token
+            auto it = generated.tokens.rbegin();
+            for (size_t i = tag.size(); i > 0; i--, it++) {
+                it = std::find_if(it, generated.tokens.rend(), [](llama_token t) { return t != LLAMA_TOKEN_NULL; });
+                if (it == generated.tokens.rend() || *it != tag[i - 1]) {
+                    return false;
+                }
+            }
+            return !tag.empty();
+        };
+        const auto & ends = task->params.sampling.reasoning_budget_end;
+        const auto & start = task->params.sampling.reasoning_budget_start;
+        if (ends_with(start)) {
+            if (stats.n_gen == start.size()) {
+                trace.rename("think"); // nothing was written before it
+            } else {
+                trace.phase("think", 0, stats.n_gen);
+            }
+        } else if (std::any_of(ends.begin(), ends.end(), ends_with)) {
+            trace.phase("write", 0, stats.n_gen);
+        }
+    }
+
+    void trace_end() {
+        if (!trace.active()) {
+            return;
+        }
+        auto & root = trace.root;
+        root.attr_int["llama.slot"] = id;
+        root.attr_int["gen_ai.usage.input_tokens"]            = task->n_tokens();
+        root.attr_int["gen_ai.usage.cache_read.input_tokens"] = stats.n_prompt_cached;
+        root.attr_int["gen_ai.usage.output_tokens"]           = stats.n_gen;
+        if (stats.n_draft_tokens > 0) {
+            root.attr_int["llama.draft_tokens"]   = stats.n_draft_tokens;
+            root.attr_int["llama.draft_accepted"] = stats.n_draft_accepted;
+        }
+        if (has_next_token && !root.is_error) {
+            root.attr_str["llama.stopped"] = "cancelled";
+        }
+        if (server_trace_content()) {
+            const auto   tokens = task->tokens.get_text_tokens();
+            const size_t n_past = std::min<size_t>(stats.n_prompt_cached, tokens.size());
+            root.attr_str["llama.input_new"] = server_trace_clip(
+                    common_detokenize(ctx_tgt, llama_tokens(tokens.begin() + n_past, tokens.end()), true));
+            // a final response that isn't streamed has taken the text
+            if (!generated.empty()) {
+                root.attr_str["llama.output"] = server_trace_clip(generated.text);
+            }
+        }
+        trace.end();
     }
 
     size_t find_stopping_strings(const std::string & text, const size_t last_token_size, bool is_full_stop) {
@@ -1287,6 +1367,15 @@ private:
         sleeping = new_state;
     }
 
+    server_trace_load trace_load;
+
+    std::string trace_model_name() const {
+        // the alias is the path of the file if none was given
+        const std::string name = params_base.model_alias.empty() ? params_base.model.get_name() : *params_base.model_alias.begin();
+        const std::filesystem::path path(name);
+        return (path.extension() == ".gguf" ? path.stem() : path.filename()).string();
+    }
+
     struct load_progress_data {
         server_context_impl * ctx;
         std::string stage;
@@ -1303,6 +1392,9 @@ private:
             const int64_t t_now = ggml_time_ms();
             const bool first = t_last == 0;
             const bool done  = progress >= 1.0f;
+            if (done && d->stage == "text_model") {
+                d->ctx->trace_load.phase("make context, warm up");
+            }
             const bool throttled = !first && !done && (t_now - t_last) < 200;
             if (throttled) {
                 return true;
@@ -1356,6 +1448,8 @@ private:
             load_progress_callback(0.0f, &load_progress_text);
         }
 
+
+        trace_load.begin();
 
         SRV_INF("loading model '%s'\n", params.model.get_name().c_str());
         SRV_TRC("local path '%s'\n", params.model.path.c_str());
@@ -1425,6 +1519,8 @@ private:
             params_base.load_progress_callback = load_progress_callback;
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
+
+        trace_load.phase("read weights");
 
         llama_init = common_init_from_params(params_base);
 
@@ -1818,6 +1914,8 @@ private:
 
         // propagate new defaults back to caller
         params = params_base;
+
+        trace_load.end(trace_model_name());
 
         if (!is_resume) {
             return init();
@@ -2357,6 +2455,11 @@ private:
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
+        if (!slot.trace.active()) {
+            slot.trace.begin(slot.task->trace, trace_model_name());
+        }
+        slot.trace.phase("read prompt");
+
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
         } else {
@@ -2404,6 +2507,7 @@ private:
             slot.generated_tokens.push_back(result.tok);
         }
         slot.has_next_token = true;
+        slot.trace_token();
 
         // check if there is incomplete UTF-8 character at the end
         bool incomplete = validate_utf8(slot.generated.text) < slot.generated.text.size();
@@ -2588,6 +2692,12 @@ private:
         send_error(task.id, error, type);
     }
 
+    void send_error(server_slot & slot, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
+        slot.trace.root.is_error = true;
+        slot.trace.root.attr_str["error.message"] = error;
+        send_error(std::as_const(slot), error, type);
+    }
+
     void send_error(const server_slot & slot, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
         send_error(slot.task->id, error, type, slot.task->n_tokens(), slot.n_ctx);
     }
@@ -2682,6 +2792,9 @@ private:
             res->content     = {};
             res->tokens      = llama_tokens{};
         } else {
+            if (slot.trace.active() && server_trace_content()) {
+                slot.trace.root.attr_str["llama.output"] = server_trace_clip(slot.generated.text);
+            }
             res->content     = std::move(slot.generated);
             res->tokens      = std::move(slot.generated_tokens);
         }
@@ -3337,6 +3450,8 @@ private:
 
                     // the task is not deferred past this point
                     if (plan.update_cache && prompt_cache) {
+                        slot->trace.begin(task.trace, trace_model_name());
+                        slot->trace.phase("swap chats in the prompt cache");
                         update_prompt_cache(*slot, task);
                     }
 
@@ -5299,6 +5414,8 @@ private:
 
             if (slot.stats.n_gen == 1) {
                 slot.stats.update_prompt_last();
+                slot.trace.progress(slot.stats.n_prompt_processed);
+                slot.trace.phase(slot.trace_is_thinking() ? "think" : "write");
                 slot.t_print_last = t_now;
                 slot.n_gen_last = 0;
             }
@@ -5563,6 +5680,7 @@ private:
             auto & slot = slots[t.id_slot];
             if (t.is_prompt && slot.stats.is_set()) {
                 slot.stats.set_prompt_last(t_now);
+                slot.trace.progress(slot.stats.n_prompt_processed);
             }
         }
     }
@@ -5746,6 +5864,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
     res->set_req(&req); // will also set spipe if needed
 
+    server_trace_parent trace = server_trace_receive(req.headers);
+
     if (!ctx_server.has_cap_chat()) {
         res->error(format_error_response("this server does not support chat/completions", ERROR_TYPE_NOT_SUPPORTED));
         return res;
@@ -5784,6 +5904,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
         }
 
+        trace.t_post = ggml_time_us();
+
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
 
         for (size_t i = 0; i < inputs.size(); i++) {
@@ -5806,6 +5928,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             task.apply_chat_session(chat_session);
 
+            task.trace   = trace;
             task.id_slot = json_value(data, "id_slot", -1);
             sse_ping_interval = task.params.sse_ping_interval;
 
