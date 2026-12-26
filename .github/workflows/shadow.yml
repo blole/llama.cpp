@@ -1,0 +1,40 @@
+# Keeps the shadow branch at upstream's master plus every open pull request
+# here (.github/shadow/shadow.py), and upstream's own workflows disabled.
+name: shadow
+
+on:
+  # _target, which runs master's workflow and script, never the pull request's
+  pull_request_target:
+    types: [opened, reopened, synchronize, closed]
+    branches: [master]
+  # for upstream's own commits
+  schedule:
+    - cron: "40 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  # to disable workflows
+  actions: write
+  contents: write
+  # for the comment on one that doesn't merge
+  pull-requests: write
+
+# one at a time; of those waiting GitHub keeps only the last, which reads all
+# the open pull requests anyway
+concurrency:
+  group: shadow
+
+jobs:
+  shadow:
+    # not strangers' pull requests, which never get onto shadow
+    if: github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - run: python3 .github/shadow/shadow.py
+        env:
+          GH_TOKEN: ${{ github.token }}
