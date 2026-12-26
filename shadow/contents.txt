@@ -1,0 +1,10 @@
+upstream a08d6ab729313aececdd998b2c803edce9600b87 1798323223
+#1 7b96d9d04b6b6ad5b56cf845444a10703c50ae3b cuda-internal-allreduce-pascal ggml-cuda : internal AllReduce on Pascal
+#2 4f0a3e1e15a015b5e378488914d7a86f0bd89f4a moe-cache-sm-tensor moe-cache : support split mode tensor
+#3 141a230263ce30be088a8e986c4728508dbf3498 cuda-allreduce-exact-small cuda : round only large tensors to BF16 in the internal AllReduce
+#4 e2705ac7ef80470003ee7aaa678cdbd791f1cb31 server-otel-traces server : OpenTelemetry traces of requests and model loads
+#5 3a4f89954aa965c383c1ec7df7d49f890cfb8fbf rpc-supports-op-buft rpc : include the buffer type in the supports_op cache key
+#6 4e365a48158acbd91d3f989447cfd17c6d6e566f upstream-35331 upstream 35331 : rpc : cut subgraph boundary recursion and use lockstep FIFO cache
+#7 c7d814559c2d2c59037133ee8c5d7680a57f40c6 upstream-33767 upstream 33767 : context : do not enable pipeline parallelism for the MTP draft context
+#8 9b073a54ad0fb919f16e711146103853a709944d moe-cache-stage-split moe-cache : upload the next layer's experts ahead, and --moe-cache-split
+#9 1953ca24b7907dfa4e90daafa548d4058b772df8 dflash2-sm-tensor DFlash2 drafts with split mode tensor
