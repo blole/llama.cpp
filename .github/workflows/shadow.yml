@@ -3,8 +3,10 @@
 name: shadow
 
 on:
-  # _target, which runs master's workflow and script, never the pull request's
-  pull_request_target:
+  # not _target, which GitHub blocks in public repositories by default. This one
+  # doesn't start for a pull request that conflicts with master; the daily run
+  # then tells it so.
+  pull_request:
     types: [opened, reopened, synchronize, closed]
     branches: [master]
   # for upstream's own commits
@@ -27,12 +29,14 @@ concurrency:
 jobs:
   shadow:
     # not strangers' pull requests, which never get onto shadow
-    if: github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
         with:
+          # the script as it is there, whatever the pull request has
+          ref: master
           fetch-depth: 0
           filter: blob:none
       - run: python3 .github/shadow/shadow.py
