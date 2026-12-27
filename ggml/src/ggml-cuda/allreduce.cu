@@ -443,9 +443,10 @@ static constexpr size_t GGML_CUDA_AR_COPY_MAX_BYTES = 32 * 1024 * 1024; // 32 MB
 // AR wire size at which the copy-engine path takes over from the chunked-
 // kernel path.  Override via GGML_CUDA_AR_COPY_THRESHOLD.
 static constexpr size_t GGML_CUDA_AR_COPY_THRESHOLD_DEFAULT = 1024 * 1024; // 1 MB
-// Chunk size (bytes on the wire) from which more than two GPUs use the two-round
-// kernel.  Override via GGML_CUDA_AR_SCATTER_THRESHOLD.
-static constexpr size_t GGML_CUDA_AR_SCATTER_THRESHOLD_DEFAULT = 16 * 1024;
+// Bytes that a GPU would read from all its peers in one round, (n - 1) chunks on
+// the wire, from which more than two GPUs use the two-round kernel.  Measured on
+// four halves of Tesla M60s.  Override via GGML_CUDA_AR_SCATTER_THRESHOLD.
+static constexpr size_t GGML_CUDA_AR_SCATTER_THRESHOLD_DEFAULT = 48 * 1024;
 // Per-call CE chunk-size heuristic: chunk_bytes = clamp(nbytes / 4, MIN, MAX).
 // The /4 keeps ~4 chunks in flight at any moment (good D2H/H2D overlap with
 // the peer); the clamps cover the cases where nbytes/4 is too small (per-
@@ -511,7 +512,7 @@ struct ggml_cuda_ar_pipeline {
     size_t   copy_bytes;   // bytes per device in host_large[] / dev_tmp[]
     size_t   copy_threshold;
     size_t   copy_chunk_bytes;
-    size_t   scatter_threshold; // more than two GPUs: chunks >= this size (bytes on the wire) take the two-round kernel
+    size_t   scatter_threshold; // more than two GPUs: from this many bytes to read per GPU, take the two-round kernel
     size_t   bf16_threshold; // tensors >= this size (bytes) are reduced via FP32->BF16 round-trip; 0 disables
     uint64_t call_count;
 
@@ -1274,7 +1275,7 @@ bool ggml_cuda_ar_allreduce(
             const size_t chunk_dst_bytes  = chunk_elems * input_type_size;
 
             const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
-            const bool scatter = n > 2 && chunk_elems * type_size >= p->scatter_threshold && chunk_elems * type_size % 16 == 0;
+            const bool scatter = n > 2 && (n - 1) * chunk_elems * type_size >= p->scatter_threshold && chunk_elems * type_size % 16 == 0;
             const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
 
             ggml_cuda_ar_ranks ranks = {};
