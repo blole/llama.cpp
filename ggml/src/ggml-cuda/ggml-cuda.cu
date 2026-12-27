@@ -2517,12 +2517,78 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     return true;
 }
 
+// LLAMA_OP_PROF=1: while /tmp/opprof is there, how long the first device takes for each kind of operation, a fused
+// group under its first node; printed once the file is gone. For measuring only (thicket#626).
+struct ggml_cuda_op_prof {
+    bool                                           enabled = getenv("LLAMA_OP_PROF") != nullptr;
+    bool                                           on      = false;
+    const ggml_backend_cuda_context *              ctx     = nullptr;
+    std::vector<cudaEvent_t>                       events;
+    std::vector<std::string>                       labels; // of the interval that starts at the event, empty: not counted
+    std::map<std::string, std::pair<int, double>>  sums;
+
+    void begin(const ggml_backend_cuda_context * c) {
+        if (!enabled || (ctx != nullptr && ctx != c)) {
+            return;
+        }
+        FILE * f = fopen("/tmp/opprof", "r");
+        on = f != nullptr;
+        if (f) {
+            fclose(f);
+            ctx = c;
+        } else if (!sums.empty()) {
+            for (const auto & [label, sum] : sums) {
+                fprintf(stderr, "OPPROF {\"op\":\"%s\",\"n\":%d,\"ms\":%.3f}\n", label.c_str(), sum.first, sum.second);
+            }
+            sums.clear();
+            ctx = nullptr;
+        }
+    }
+
+    void mark(ggml_backend_cuda_context * c, const ggml_tensor * node) {
+        if (!on || c != ctx) {
+            return;
+        }
+        if (labels.size() == events.size()) {
+            cudaEvent_t ev;
+            CUDA_CHECK(cudaEventCreate(&ev));
+            events.push_back(ev);
+        }
+        CUDA_CHECK(cudaEventRecord(events[labels.size()], c->stream()));
+        std::string label;
+        if (node != nullptr) {
+            label = std::string(ggml_op_name(node->op)) + " " + node->name;
+            label = label.substr(0, label.find_last_not_of("0123456789") + 1);
+        }
+        labels.push_back(label);
+    }
+
+    // the stream is empty
+    void flush(const ggml_backend_cuda_context * c) {
+        if (c != ctx || labels.empty()) {
+            return;
+        }
+        for (size_t i = 0; i + 1 < labels.size(); i++) {
+            if (!labels[i].empty()) {
+                float ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, events[i], events[i + 1]));
+                auto & sum = sums[labels[i]];
+                sum.first++;
+                sum.second += ms;
+            }
+        }
+        labels.clear();
+    }
+};
+static ggml_cuda_op_prof g_op_prof;
+
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     ggml_cuda_internal_async_serve(*cuda_ctx);
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    g_op_prof.flush(cuda_ctx);
 
     GGML_UNUSED(backend);
 }
@@ -2881,6 +2947,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
+                g_op_prof.mark(cuda_ctx, node);
+
                 int nodes_to_skip = ggml_cuda_fusion_disabled(cuda_ctx->device) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 // only the first node of a fused group can join
@@ -3038,7 +3106,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }
 
+    g_op_prof.begin(cuda_ctx);
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    g_op_prof.mark(cuda_ctx, nullptr);
 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
