@@ -2410,7 +2410,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
 
     auto & prof = backend_ctx->prof;
-    const bool do_prof = prof.every > 0;
+    // on only while /tmp/metaprof is there, so that one server start can be measured both with and without
+    bool do_prof = false;
+    if (prof.every > 0) {
+        if (FILE * f = fopen("/tmp/metaprof", "r")) {
+            fclose(f);
+            do_prof = true;
+        } else {
+            prof.t_done = 0;
+            prof.accs.clear();
+        }
+    }
     int64_t prof_t0 = 0, prof_main = 0, prof_sync = 0;
     if (do_prof) {
         prof_t0 = ggml_time_us();
