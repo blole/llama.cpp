@@ -6,7 +6,9 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstdio>
 #include <cinttypes>
@@ -16,11 +18,17 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 struct ggml_backend_meta_device;
 struct ggml_backend_meta_buffer_type;
@@ -2156,6 +2164,102 @@ static ggml_guid_t ggml_backend_meta_guid() {
     return &guid;
 }
 
+// Submits the subgraphs of the devices in parallel, one thread per device, the calling thread is the one of device 0.
+// A subgraph ends at each reduction, so there are many small ones. In token generation the devices can compute them faster than one thread
+//     launches their kernels for all the devices.
+// The threads spin between the subgraphs of a graph, and sleep between graphs.
+struct ggml_backend_meta_submit_threads {
+    using func_t = ggml_status (*)(void * ctx, size_t j);
+
+    std::vector<std::thread> threads;
+    std::mutex               mutex;
+    std::condition_variable  cv;
+    std::atomic<bool>        active{false}; // a graph is being submitted
+    bool                     stop = false;
+
+    func_t                 func = nullptr;
+    void *                 ctx  = nullptr;
+    std::atomic<uint64_t>  i_task{0};
+    std::atomic<size_t>    n_pending{0};
+    std::atomic<int>       status{GGML_STATUS_SUCCESS};
+
+    explicit ggml_backend_meta_submit_threads(size_t n_devices) {
+        for (size_t j = 1; j < n_devices; j++) {
+            threads.emplace_back([this, j] { work(j); });
+        }
+    }
+
+    ~ggml_backend_meta_submit_threads() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv.notify_all();
+        for (std::thread & t : threads) {
+            t.join();
+        }
+    }
+
+    static void relax() {
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
+
+    void work(size_t j) {
+        uint64_t i_done = 0;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock, [&] { return stop || active.load(); });
+                if (stop) {
+                    return;
+                }
+            }
+            while (active.load(std::memory_order_acquire) || i_task.load(std::memory_order_acquire) != i_done) {
+                if (i_task.load(std::memory_order_acquire) == i_done) {
+                    relax();
+                    continue;
+                }
+                i_done++;
+                const ggml_status res = func(ctx, j);
+                if (res != GGML_STATUS_SUCCESS) {
+                    status.store(res);
+                }
+                n_pending.fetch_sub(1, std::memory_order_release);
+            }
+        }
+    }
+
+    void begin() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            active.store(true);
+        }
+        cv.notify_all();
+    }
+
+    void end() {
+        active.store(false);
+    }
+
+    // call func for each device, returns when all of them are done
+    ggml_status run(func_t func, void * ctx) {
+        this->func = func;
+        this->ctx  = ctx;
+        status.store(GGML_STATUS_SUCCESS);
+        n_pending.store(threads.size(), std::memory_order_relaxed);
+        i_task.fetch_add(1, std::memory_order_release);
+        const ggml_status res = func(ctx, 0);
+        while (n_pending.load(std::memory_order_acquire) != 0) {
+            relax();
+        }
+        return res != GGML_STATUS_SUCCESS ? res : (ggml_status) status.load();
+    }
+};
+
 // LLAMA_META_PROF=<n>: every n graphs of the same batch size, print where their time went (thicket#626)
 typedef int (*ggml_backend_comm_prof_t)(void * comm_ctx, int what, float * ms);
 
@@ -2173,6 +2277,7 @@ struct ggml_backend_meta_prof {
 
 struct ggml_backend_meta_context {
     ggml_backend_meta_prof prof;
+    std::unique_ptr<ggml_backend_meta_submit_threads> submit_threads;
     enum sync_op_type {
         SYNC_NONE = 0,
         SYNC_ALLREDUCE,
@@ -2247,6 +2352,11 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
+            // the devices of a communicator are of the same backend (CUDA, HIP), which can submit to different devices from different threads
+            const char * GGML_META_SUBMIT_THREADS = getenv("GGML_META_SUBMIT_THREADS");
+            if (GGML_META_SUBMIT_THREADS != nullptr && atoi(GGML_META_SUBMIT_THREADS) != 0) {
+                submit_threads = std::make_unique<ggml_backend_meta_submit_threads>(n_devs);
+            }
             if (const char * env = getenv("LLAMA_META_PROF")) {
                 prof.every = atoi(env);
                 prof.mark = (ggml_backend_comm_prof_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
@@ -2259,6 +2369,7 @@ struct ggml_backend_meta_context {
     }
 
     ~ggml_backend_meta_context() {
+        submit_threads.reset();
         if (comm_ctx != nullptr) {
             ggml_backend_comm_free_t comm_free = (ggml_backend_comm_free_t) ggml_backend_reg_get_proc_address(
                 ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_configs[0].backend)), "ggml_backend_comm_free");
@@ -3333,6 +3444,28 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         return GGML_STATUS_SUCCESS;
     };
 
+    struct submit_t {
+        ggml_backend_meta_context * backend_ctx;
+        size_t                      i; // subgraph
+
+        static ggml_status run(void * ctx, size_t j) {
+            const submit_t * s = (const submit_t *) ctx;
+            auto & bcj = s->backend_ctx->backend_configs[j];
+            if (bcj.cgraphs[s->i].cgraph_main->n_nodes == 0) {
+                return GGML_STATUS_SUCCESS;
+            }
+            return ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[s->i].cgraph_main);
+        }
+    } submit = { backend_ctx, 0 };
+
+    // not worth waking the threads for a single subgraph
+    ggml_backend_meta_submit_threads * threads = backend_ctx->n_subgraphs > 1 ? backend_ctx->submit_threads.get() : nullptr;
+    struct threads_guard_t {
+        ggml_backend_meta_submit_threads * threads;
+        explicit threads_guard_t(ggml_backend_meta_submit_threads * threads) : threads(threads) { if (threads) { threads->begin(); } }
+        ~threads_guard_t() { if (threads) { threads->end(); } }
+    } threads_guard(threads);
+
     const int64_t prof_t1 = do_prof ? ggml_time_us() : 0;
     int64_t prof_t = prof_t1;
     if (do_prof) {
@@ -3346,14 +3479,18 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             prof_sync += t - prof_t;
             prof_t = t;
         }
-        for (size_t j = 0; j < n_backends; j++) {
-            auto & bcj = backend_ctx->backend_configs[j];
-            if (bcj.cgraphs[i].cgraph_main->n_nodes == 0) {
-                continue;
-            }
-            const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
+        submit.i = i;
+        if (threads) {
+            const ggml_status status = threads->run(submit_t::run, &submit);
             if (status != GGML_STATUS_SUCCESS) {
                 return status;
+            }
+        } else {
+            for (size_t j = 0; j < n_backends; j++) {
+                const ggml_status status = submit_t::run(&submit, j);
+                if (status != GGML_STATUS_SUCCESS) {
+                    return status;
+                }
             }
         }
 
