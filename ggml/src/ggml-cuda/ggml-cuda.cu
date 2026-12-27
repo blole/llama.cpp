@@ -1549,6 +1549,10 @@ struct ggml_backend_cuda_comm_context {
 
     ggml_cuda_ar_pipeline *     ar_pipeline = nullptr;
 
+    // LLAMA_META_PROF: [mark][device]
+    std::vector<std::vector<cudaEvent_t>> prof_events;
+    size_t                                prof_n = 0;
+
     // Number of ranks in the communicator when each rank is a separate process. Zero unless
     // comm_init_rank created this context.
     int                         world_size = 0;
@@ -1929,6 +1933,41 @@ static void * ggml_backend_cuda_comm_init_rank(ggml_backend_t backend, int rank,
     return ret;
 }
 #endif // GGML_USE_NCCL
+
+// LLAMA_META_PROF: what = 0 starts a graph, 1 marks a point on every device's stream, 2 returns the number of
+// marks, the start included, and the ms from the start to each, [mark][device]
+static int ggml_backend_cuda_comm_prof(void * comm_ctx_v, int what, float * ms) {
+    auto * ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    const size_t n = ctx->backends.size();
+    if (what == 2) {
+        for (size_t i = 0; i < ctx->prof_n; ++i) {
+            for (size_t j = 0; j < n; ++j) {
+                ggml_cuda_set_device(ctx->dev_ids[j]);
+                CUDA_CHECK(cudaEventSynchronize(ctx->prof_events[i][j]));
+                CUDA_CHECK(cudaEventElapsedTime(&ms[i*n + j], ctx->prof_events[0][j], ctx->prof_events[i][j]));
+            }
+        }
+        return (int) ctx->prof_n;
+    }
+    if (what == 0) {
+        ctx->prof_n = 0;
+    }
+    if (ctx->prof_n == ctx->prof_events.size()) {
+        std::vector<cudaEvent_t> evs(n);
+        for (size_t j = 0; j < n; ++j) {
+            ggml_cuda_set_device(ctx->dev_ids[j]);
+            CUDA_CHECK(cudaEventCreate(&evs[j]));
+        }
+        ctx->prof_events.push_back(std::move(evs));
+    }
+    for (size_t j = 0; j < n; ++j) {
+        ggml_cuda_set_device(ctx->dev_ids[j]);
+        CUDA_CHECK(cudaEventRecord(ctx->prof_events[ctx->prof_n][j],
+            static_cast<ggml_backend_cuda_context *>(ctx->backends[j]->context)->stream()));
+    }
+    ctx->prof_n++;
+    return 0;
+}
 
 // Top-level dispatch -- calls the function pointer chosen by comm_init.
 // Returns false to let the meta-backend's butterfly run.
@@ -4340,6 +4379,8 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_hub_launch") == 0) {
         return (void *)ggml_backend_cuda_hub_launch;
+    if (strcmp(name, "ggml_backend_comm_prof") == 0) {
+        return (void *)ggml_backend_cuda_comm_prof;
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor;

@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
+#include <cstdio>
+#include <cinttypes>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -2153,7 +2156,23 @@ static ggml_guid_t ggml_backend_meta_guid() {
     return &guid;
 }
 
+// LLAMA_META_PROF=<n>: every n graphs of the same batch size, print where their time went (thicket#626)
+typedef int (*ggml_backend_comm_prof_t)(void * comm_ctx, int what, float * ms);
+
+struct ggml_backend_meta_prof {
+    struct acc {
+        int    n = 0, n_rebuild = 0, n_sync = 0;
+        double gap = 0, rebuild = 0, submit_main = 0, submit_sync = 0, wall = 0;
+        std::vector<double> compute, wait, transfer;
+    };
+    int every = 0;
+    int64_t t_done = 0;
+    ggml_backend_comm_prof_t mark = nullptr;
+    std::map<int64_t, acc> accs;
+};
+
 struct ggml_backend_meta_context {
+    ggml_backend_meta_prof prof;
     enum sync_op_type {
         SYNC_NONE = 0,
         SYNC_ALLREDUCE,
@@ -2244,6 +2263,14 @@ struct ggml_backend_meta_context {
             comm_allreduce = (ggml_backend_comm_allreduce_tensor_t)
                 ggml_backend_reg_get_proc_address(comm_reg, "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
+            if (const char * env = getenv("LLAMA_META_PROF")) {
+                prof.every = atoi(env);
+                prof.mark = (ggml_backend_comm_prof_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_prof");
+                if (prof.mark == nullptr) {
+                    prof.every = 0;
+                }
+            }
         }
     }
 
@@ -2396,6 +2423,13 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
     const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
+
+    auto & prof = backend_ctx->prof;
+    const bool do_prof = prof.every > 0;
+    int64_t prof_t0 = 0, prof_main = 0, prof_sync = 0;
+    if (do_prof) {
+        prof_t0 = ggml_time_us();
+    }
 
     bool max_nnodes_raised = false;
     if (cgraph->n_nodes > backend_ctx->max_nnodes) {
@@ -3304,7 +3338,19 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         return GGML_STATUS_SUCCESS;
     };
 
+    const int64_t prof_t1 = do_prof ? ggml_time_us() : 0;
+    int64_t prof_t = prof_t1;
+    if (do_prof) {
+        prof.mark(backend_ctx->comm_ctx, 0, nullptr);
+    }
+
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
+        if (do_prof && i > 0) {
+            prof.mark(backend_ctx->comm_ctx, 1, nullptr); // synced
+            const int64_t t = ggml_time_us();
+            prof_sync += t - prof_t;
+            prof_t = t;
+        }
         for (const size_t j : backend_ctx->start_order) {
             auto & bcj = backend_ctx->backend_configs[j];
             if (bcj.cgraphs[i].cgraph_main->n_nodes == 0) {
@@ -3318,6 +3364,13 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
         if (n_backends <= 1) {
             continue;
+        }
+
+        if (do_prof) {
+            prof.mark(backend_ctx->comm_ctx, 1, nullptr); // computed
+            const int64_t t = ggml_time_us();
+            prof_main += t - prof_t;
+            prof_t = t;
         }
 
         const auto sync_type = backend_ctx->subgraph_sync[i].type;
@@ -3344,6 +3397,63 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 return status;
             }
         }
+    }
+    if (do_prof && n_backends > 1 && backend_ctx->n_subgraphs > 1) {
+        prof.mark(backend_ctx->comm_ctx, 1, nullptr);
+        prof_sync += ggml_time_us() - prof_t;
+        for (size_t j = 0; j < n_backends; j++) {
+            ggml_backend_synchronize(backend_ctx->backend_configs[j].backend);
+        }
+        const int64_t t_done = ggml_time_us();
+
+        // ms since the graph's start, on each device, at the end of each main graph (odd) and each sync (even)
+        std::vector<float> ms((2*backend_ctx->n_subgraphs + 1)*n_backends);
+        const int n_marks = prof.mark(backend_ctx->comm_ctx, 2, ms.data());
+        GGML_ASSERT(n_marks == (int) (2*backend_ctx->n_subgraphs + 1));
+
+        int64_t key = 0;
+        for (const auto & sync : backend_ctx->subgraph_sync) {
+            if (sync.type == ggml_backend_meta_context::SYNC_ALLREDUCE) {
+                key = ggml_nelements(sync.nodes[0]);
+                break;
+            }
+        }
+        auto & a = prof.accs[key];
+        a.compute.resize(n_backends);
+        a.wait.resize(n_backends);
+        a.transfer.resize(n_backends);
+        a.n++;
+        a.n_rebuild   += needs_rebuild;
+        a.n_sync      += backend_ctx->n_subgraphs;
+        a.gap         += prof.t_done > 0 ? (prof_t0 - prof.t_done)*1e-3 : 0.0;
+        a.rebuild     += (prof_t1 - prof_t0)*1e-3;
+        a.submit_main += prof_main*1e-3;
+        a.submit_sync += prof_sync*1e-3;
+        a.wall        += (t_done - prof_t0)*1e-3;
+        for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
+            const float * m0 = ms.data() + (2*i    )*n_backends;
+            const float * m1 = ms.data() + (2*i + 1)*n_backends;
+            const float * m2 = ms.data() + (2*i + 2)*n_backends;
+            const float last = *std::max_element(m1, m1 + n_backends);
+            for (size_t j = 0; j < n_backends; j++) {
+                a.compute[j]  += m1[j] - m0[j];
+                a.wait[j]     += last  - m1[j];
+                a.transfer[j] += m2[j] - last;
+            }
+        }
+        if (a.n == prof.every) {
+            std::string dev;
+            for (size_t j = 0; j < n_backends; j++) {
+                char buf[128];
+                snprintf(buf, sizeof(buf), "%s[%.3f,%.3f,%.3f]", j ? "," : "", a.compute[j]/a.n, a.wait[j]/a.n, a.transfer[j]/a.n);
+                dev += buf;
+            }
+            fprintf(stderr, "METAPROF {\"ne\":%" PRId64 ",\"n\":%d,\"rebuilt\":%d,\"syncs\":%d,\"gap\":%.3f,\"rebuild\":%.3f,\"submit_main\":%.3f,"
+                "\"submit_sync\":%.3f,\"wall\":%.3f,\"compute_wait_transfer\":[%s]}\n",
+                key, a.n, a.n_rebuild, a.n_sync/a.n, a.gap/a.n, a.rebuild/a.n, a.submit_main/a.n, a.submit_sync/a.n, a.wall/a.n, dev.c_str());
+            a = {};
+        }
+        prof.t_done = ggml_time_us();
     }
     return GGML_STATUS_SUCCESS;
 }
