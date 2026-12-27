@@ -235,6 +235,138 @@ static __global__ void ggml_cuda_ar_kernel(
     }
 }
 
+// Spin until another rank's block has signalled `token`.
+static __device__ __forceinline__ void ggml_cuda_ar_wait(const int * p, int token) {
+    while (ggml_cuda_ar_signal_get(p) != token) {
+#ifdef GGML_USE_HIP
+        // Equals ~100ns at 2500 MHz (sleeps for n * [1,64] clock cycles)
+        __builtin_amdgcn_s_sleep(4);
+#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+        __nanosleep(100);
+#else
+        // no __nanosleep before Volta: about 100 ns between two reads of the host memory
+        for (const uint32_t t0 = clock(); (uint32_t) clock() - t0 < 170; ) {}
+#endif // GGML_USE_HIP
+    }
+}
+
+// Chunked kernel AllReduce in two rounds, for more than two GPUs: each GPU sums
+// one slice of the tensor and fetches the sums of the other slices.  It waits
+// for its peers twice, but reads 2*(n - 1)/n times the tensor's size over PCIe
+// instead of (n - 1) times.
+//
+// host_mine holds this rank's contributions to the slices of the others and,
+// in the place of its own slice, that slice's sum.  Block b handles the same
+// stripe of every slice on all GPUs, so it only waits for block b of the peers.
+// The second signal is the int after the first in the block's arrival slot.
+// count must be a multiple of the vector size.
+template <typename T_dst, typename T_wire>
+static __global__ void ggml_cuda_ar_scatter_kernel(
+        T_dst *            buf,
+        T_wire *           host_mine,
+        ggml_cuda_ar_ranks ranks,
+        int                count,
+        int                token) {
+    constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
+    constexpr int ARRIVAL_INTS  = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
+
+    const int nt        = blockDim.x;
+    const int gtid      = blockIdx.x * nt + threadIdx.x;
+    const int gnt       = gridDim.x * nt;
+    const int count_vec = count / ELEMS_PER_VEC;
+    const int slice     = (count_vec + ranks.n - 1) / ranks.n; // vectors per slice, the last ones can be shorter
+    const int own_begin = ranks.rank * slice;
+    const int own_end   = min(own_begin + slice, count_vec);
+    int * const arrival = ranks.arrival[ranks.rank] + blockIdx.x * ARRIVAL_INTS;
+
+    // Contributions to the slices of the others.
+    for (int r = 0; r < ranks.n; ++r) {
+        if (r == ranks.rank) {
+            continue;
+        }
+        const int end = min((r + 1) * slice, count_vec);
+        for (int i = r * slice + gtid; i < end; i += gnt) {
+            T_wire wire[ELEMS_PER_VEC];
+            #pragma unroll
+            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                wire[k] = ggml_cuda_cast<T_wire>(buf[i * ELEMS_PER_VEC + k]);
+            }
+            ggml_cuda_memcpy_1<sizeof(wire)>(&host_mine[i * ELEMS_PER_VEC], wire);
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        ggml_cuda_ar_signal_set(arrival, token);
+        __threadfence_system();
+        for (int r = 0; r < ranks.n; ++r) {
+            if (r != ranks.rank) {
+                ggml_cuda_ar_wait(ranks.arrival[r] + blockIdx.x * ARRIVAL_INTS, token);
+            }
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+
+    // Sum the own slice in rank order, and round it like the peers will get it.
+    for (int i = own_begin + gtid; i < own_end; i += gnt) {
+        const int off = i * ELEMS_PER_VEC;
+        float sum[ELEMS_PER_VEC];
+        for (int r = 0; r < ranks.n; ++r) {
+            T_wire wire[ELEMS_PER_VEC];
+            if (r == ranks.rank) {
+                #pragma unroll
+                for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                    wire[k] = ggml_cuda_cast<T_wire>(buf[off + k]);
+                }
+            } else {
+                ggml_cuda_memcpy_1<sizeof(wire)>(wire, static_cast<const T_wire *>(ranks.host[r]) + off);
+            }
+            #pragma unroll
+            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                const float v = ggml_cuda_cast<float>(wire[k]);
+                sum[k] = r == 0 ? v : sum[k] + v;
+            }
+        }
+        T_wire wire[ELEMS_PER_VEC];
+        #pragma unroll
+        for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+            wire[k]      = ggml_cuda_cast<T_wire>(sum[k]);
+            buf[off + k] = ggml_cuda_cast<T_dst>(wire[k]);
+        }
+        ggml_cuda_memcpy_1<sizeof(wire)>(&host_mine[off], wire);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        ggml_cuda_ar_signal_set(arrival + 1, token);
+        __threadfence_system();
+        for (int r = 0; r < ranks.n; ++r) {
+            if (r != ranks.rank) {
+                ggml_cuda_ar_wait(ranks.arrival[r] + blockIdx.x * ARRIVAL_INTS + 1, token);
+            }
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+
+    // The sums of the other slices.
+    for (int r = 0; r < ranks.n; ++r) {
+        if (r == ranks.rank) {
+            continue;
+        }
+        const int end = min((r + 1) * slice, count_vec);
+        for (int i = r * slice + gtid; i < end; i += gnt) {
+            T_wire wire[ELEMS_PER_VEC];
+            ggml_cuda_memcpy_1<sizeof(wire)>(wire, static_cast<const T_wire *>(ranks.host[r]) + i * ELEMS_PER_VEC);
+            #pragma unroll
+            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                buf[i * ELEMS_PER_VEC + k] = ggml_cuda_cast<T_dst>(wire[k]);
+            }
+        }
+    }
+}
+
 // Combined load-convert-add kernel.  The peer's contribution arrives as T_src
 // (which may be a lower-precision type than T_dst when the BF16 round-trip is
 // active).  For bit-equivalence between the two GPUs, dst is first rounded
@@ -311,6 +443,9 @@ static constexpr size_t GGML_CUDA_AR_COPY_MAX_BYTES = 32 * 1024 * 1024; // 32 MB
 // AR wire size at which the copy-engine path takes over from the chunked-
 // kernel path.  Override via GGML_CUDA_AR_COPY_THRESHOLD.
 static constexpr size_t GGML_CUDA_AR_COPY_THRESHOLD_DEFAULT = 1024 * 1024; // 1 MB
+// Chunk size (bytes on the wire) from which more than two GPUs use the two-round
+// kernel.  Override via GGML_CUDA_AR_SCATTER_THRESHOLD.
+static constexpr size_t GGML_CUDA_AR_SCATTER_THRESHOLD_DEFAULT = 16 * 1024;
 // Per-call CE chunk-size heuristic: chunk_bytes = clamp(nbytes / 4, MIN, MAX).
 // The /4 keeps ~4 chunks in flight at any moment (good D2H/H2D overlap with
 // the peer); the clamps cover the cases where nbytes/4 is too small (per-
@@ -376,6 +511,7 @@ struct ggml_cuda_ar_pipeline {
     size_t   copy_bytes;   // bytes per device in host_large[] / dev_tmp[]
     size_t   copy_threshold;
     size_t   copy_chunk_bytes;
+    size_t   scatter_threshold; // more than two GPUs: chunks >= this size (bytes on the wire) take the two-round kernel
     size_t   bf16_threshold; // tensors >= this size (bytes) are reduced via FP32->BF16 round-trip; 0 disables
     uint64_t call_count;
 
@@ -505,6 +641,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // generation) stay exact.  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable the
     // round-trip, or to 1 to use it for all sizes.
     p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 32768*sizeof(float));
+    p->scatter_threshold = ggml_cuda_ar_env_u64("GGML_CUDA_AR_SCATTER_THRESHOLD", GGML_CUDA_AR_SCATTER_THRESHOLD_DEFAULT);
     for (size_t i = 0; i < n_devices; ++i) {
         p->devices[i] = devices[i];
     }
@@ -1137,6 +1274,7 @@ bool ggml_cuda_ar_allreduce(
             const size_t chunk_dst_bytes  = chunk_elems * input_type_size;
 
             const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
+            const bool scatter = n > 2 && chunk_elems * type_size >= p->scatter_threshold && chunk_elems * type_size % 16 == 0;
             const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
 
             ggml_cuda_ar_ranks ranks = {};
@@ -1163,7 +1301,12 @@ bool ggml_cuda_ar_allreduce(
                 }
 
 #define LAUNCH_AR_KERNEL(T_dst, T_wire) \
-                ggml_cuda_ar_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
+                if (scatter) { \
+                    ggml_cuda_ar_scatter_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
+                        reinterpret_cast<T_dst *>(data), \
+                        reinterpret_cast<T_wire *>(p->host_buf[i].dev + (size_t) slot * p->buf_bytes), \
+                        ranks, static_cast<int>(chunk_elems), token); \
+                } else ggml_cuda_ar_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
                     reinterpret_cast<const T_dst *>(data), \
                     reinterpret_cast<T_dst *>(data), \
                     reinterpret_cast<T_wire *>(p->host_buf[i].dev + (size_t) slot * p->buf_bytes), \
