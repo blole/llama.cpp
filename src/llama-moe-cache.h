@@ -54,8 +54,9 @@ class llama_moe_cache {
 public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
+    // split overrides how size is divided among the devices (size: llama_max_devices())
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, const float * split = nullptr);
     ~llama_moe_cache();
 
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
@@ -100,6 +101,9 @@ public:
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
 
+    // true if expert e of w can be copied from the cache of backend
+    bool has_expert(ggml_backend_t backend, const ggml_tensor * w, int64_t e) const;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     // fill the empty slots of every group with whole layers, front to back, until each group is full, once, after borrowing
@@ -140,3 +144,28 @@ private:
 };
 
 using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
+
+// for large batches: uploads the host experts of the next MoE layer to a device buffer while the device computes the current layer
+// the upload runs on a second backend of the device, so it does not wait for the compute
+class llama_moe_stage {
+public:
+    // cache is optional, the experts in the cache are not staged
+    llama_moe_stage(const llama_model & model, const std::vector<ggml_backend_t> & backends, const llama_moe_cache * cache);
+    ~llama_moe_stage();
+
+    // make backend wait for the upload of the staged experts of w, returns false if w is not staged
+    bool wait(ggml_backend_t backend, const ggml_tensor * w);
+
+    // copy the staged experts of w, starting at expert e and up to expert last, to the copy dst of w
+    // returns the number of experts copied, 0 if expert e is not staged
+    int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
+
+    // start the upload of all experts of the next layer that are not in the cache, to the buffer that staged w
+    void upload_next(ggml_backend_t backend, const ggml_tensor * w);
+
+private:
+    struct impl;
+    std::unique_ptr<impl> pimpl;
+};
+
+using llama_moe_stage_ptr = std::unique_ptr<llama_moe_stage>;
