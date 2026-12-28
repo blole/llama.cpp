@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -2283,6 +2284,7 @@ struct ggml_backend_meta_context {
         SYNC_ALLREDUCE,
         SYNC_TOP_K,
         SYNC_GET_ROWS,
+        SYNC_FIRST, // computed by the first backend only and copied to the others
     };
     struct subgraph_sync_config {
         sync_op_type               type = SYNC_NONE;
@@ -2319,6 +2321,11 @@ struct ggml_backend_meta_context {
     size_t                      n_subgraphs   = 0;
     uint64_t                    uid           = 0;
 
+    // Mirrored nodes are computed by every backend on its own. Devices of different kinds round differently, so that
+    //     the backends can select different experts of a MoE model and then add up slices that do not belong together.
+    //     In that case the first backend selects the experts for all of them.
+    bool                        sync_experts  = false;
+
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
 
@@ -2337,8 +2344,16 @@ struct ggml_backend_meta_context {
             name += ggml_backend_dev_name(simple_dev);
             simple_backends.push_back(ggml_backend_dev_init(simple_dev, params));
             backend_configs.emplace_back(simple_backends.back(), n_reduce_steps);
+            if (strcmp(ggml_backend_dev_description(simple_dev), ggml_backend_dev_description(ggml_backend_meta_dev_simple_dev(meta_dev, 0))) != 0) {
+                sync_experts = true;
+            }
         }
         name += ")";
+
+        const char * GGML_META_SYNC_EXPERTS = getenv("GGML_META_SYNC_EXPERTS");
+        if (GGML_META_SYNC_EXPERTS != nullptr) {
+            sync_experts = atoi(GGML_META_SYNC_EXPERTS) != 0;
+        }
 
         if (n_devs > 1) {
             ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
@@ -2602,6 +2617,18 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
 
         {
+            // The nodes that select experts, i.e. the IDs of the matrix multiplications with them:
+            std::set<const ggml_tensor *> expert_ids;
+            if (backend_ctx->sync_experts) {
+                for (int i = 0; i < cgraph->n_nodes; i++) {
+                    const ggml_tensor * node = cgraph->nodes[i];
+                    if (node->op == GGML_OP_MUL_MAT_ID) {
+                        const ggml_tensor * ids = node->src[2];
+                        expert_ids.insert(ids->view_src != nullptr ? ids->view_src : ids);
+                    }
+                }
+            }
+
             auto get_node_sync_op = [&](const ggml_tensor * node) -> ggml_backend_meta_context::sync_op_type {
                 if (n_backends <= 1 || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_nelements(node) == 0) {
                     return ggml_backend_meta_context::SYNC_NONE;
@@ -2621,6 +2648,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                         ggml_backend_meta_get_split_state(node->src[0], /*assume_sync =*/ true).axis == GGML_BACKEND_SPLIT_AXIS_1 &&
                         ggml_backend_meta_get_split_state(node->src[1], /*assume_sync =*/ true).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
                     return ggml_backend_meta_context::SYNC_GET_ROWS;
+                }
+                if (ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && node->op != GGML_OP_NONE && ggml_is_contiguous(node) &&
+                        expert_ids.count(node) != 0) {
+                    return ggml_backend_meta_context::SYNC_FIRST;
                 }
                 return ggml_backend_meta_context::SYNC_NONE;
             };
@@ -2757,7 +2788,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
                     const auto next_sync = get_node_sync_op(next);
                     if (next_sync == ggml_backend_meta_context::SYNC_TOP_K ||
-                            next_sync == ggml_backend_meta_context::SYNC_GET_ROWS) {
+                            next_sync == ggml_backend_meta_context::SYNC_GET_ROWS ||
+                            next_sync == ggml_backend_meta_context::SYNC_FIRST) {
                         return i_delayed;
                     }
                     if (next_sync != ggml_backend_meta_context::SYNC_ALLREDUCE) {
@@ -2801,6 +2833,12 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 const bool new_subgraph = (i + 1 == cgraph->n_nodes) || (sync_op != ggml_backend_meta_context::SYNC_NONE);
                 if (!new_subgraph) {
                     continue;
+                }
+
+                if (sync_op == ggml_backend_meta_context::SYNC_FIRST) {
+                    for (size_t j = 1; j < n_backends; j++) {
+                        backend_ctx->backend_configs[j].nodes[i]->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+                    }
                 }
 
                 const int i_delayed = sync_op == ggml_backend_meta_context::SYNC_ALLREDUCE ? get_i_delayed(i) : i;
@@ -3527,6 +3565,12 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             const ggml_status status = sync_get_rows(i);
             if (status != GGML_STATUS_SUCCESS) {
                 return status;
+            }
+        } else if (sync_type == ggml_backend_meta_context::SYNC_FIRST) {
+            const auto & nodes = backend_ctx->subgraph_sync[i].nodes;
+            for (size_t j = 1; j < n_backends; j++) {
+                ggml_backend_tensor_copy_async(
+                    backend_ctx->backend_configs[0].backend, backend_ctx->backend_configs[j].backend, nodes[0], nodes[j]);
             }
         }
     }
