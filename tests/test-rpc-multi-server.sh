@@ -5,12 +5,14 @@ server=$1
 client=$2
 port_a=$((40000 + $$ % 10000))
 port_b=$((port_a + 1))
+port_c=$((port_a + 2))
 endpoint_a="127.0.0.1:${port_a}"
 endpoint_b="127.0.0.1:${port_b}"
+endpoint_c="127.0.0.1:${port_c}"
 test_dir=$(mktemp -d)
 
 cleanup() {
-    kill "${pid_a:-}" "${pid_b:-}" 2>/dev/null || true
+    kill "${pid_a:-}" "${pid_b:-}" "${pid_c:-}" 2>/dev/null || true
     rm -rf "$test_dir"
 }
 trap cleanup EXIT
@@ -33,10 +35,14 @@ wait_for_port() {
 pid_a=$!
 "$server" --device CPU --host 127.0.0.1 --port "$port_b" >"$test_dir/server-b.log" 2>&1 &
 pid_b=$!
+# the client binary serves two devices that do not support each other's buffers
+"$client" "$endpoint_c" >"$test_dir/server-c.log" 2>&1 &
+pid_c=$!
 wait_for_port "$port_a"
 wait_for_port "$port_b"
+wait_for_port "$port_c"
 
-"$client" "$endpoint_a" "$endpoint_b"
+"$client" "$endpoint_a" "$endpoint_b" "$endpoint_c"
 
 if grep -q "has a data pointer but no buffer" "$test_dir/server-b.log"; then
     cat "$test_dir/server-b.log"

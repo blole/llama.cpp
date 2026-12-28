@@ -1,4 +1,5 @@
 #include "ggml-alloc.h"
+#include "ggml-backend-impl.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
 #include "ggml-rpc.h"
@@ -6,12 +7,50 @@
 
 #include <cstring>
 
+// CPU devices that only support ops on their own buffers, like GPUs
+static ggml_backend_device      dummy_devs[2];
+static ggml_backend_buffer_type dummy_bufts[2];
+
+static ggml_backend_buffer_type_t dummy_dev_get_buffer_type(ggml_backend_dev_t dev) {
+    return &dummy_bufts[dev - dummy_devs];
+}
+
+static ggml_backend_t dummy_dev_init_backend(ggml_backend_dev_t dev, const char * params) {
+    ggml_backend_t backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, params);
+    backend->device = dev;
+    return backend;
+}
+
+static bool dummy_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    return op->src[0]->buffer->buft == dummy_dev_get_buffer_type(dev);
+}
+
+static void start_server(const char * endpoint) {
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    for (int i = 0; i < 2; i++) {
+        dummy_devs[i] = *cpu_dev;
+        dummy_devs[i].iface.get_buffer_type = dummy_dev_get_buffer_type;
+        dummy_devs[i].iface.init_backend    = dummy_dev_init_backend;
+        dummy_devs[i].iface.supports_op     = dummy_dev_supports_op;
+        dummy_bufts[i] = *ggml_backend_dev_buffer_type(cpu_dev);
+        dummy_bufts[i].device = &dummy_devs[i];
+    }
+    ggml_backend_dev_t server_devs[2] = { &dummy_devs[0], &dummy_devs[1] };
+    ggml_backend_rpc_start_server(endpoint, nullptr, 1, 2, server_devs);
+}
+
 int main(int argc, char ** argv) {
-    GGML_ASSERT(argc == 3);
     ggml_backend_load_all();
 
+    if (argc == 2) {
+        start_server(argv[1]);
+        return 1;
+    }
+
+    GGML_ASSERT(argc == 4);
     const char * endpoint_a = argv[1];
     const char * endpoint_b = argv[2];
+    const char * endpoint_c = argv[3];
 
     ggml_backend_t backend_a = ggml_backend_rpc_init(endpoint_a, 0);
     ggml_backend_t backend_b = ggml_backend_rpc_init(endpoint_b, 0);
@@ -196,6 +235,36 @@ int main(int argc, char ** argv) {
 
         ggml_backend_buffer_free(buffer_graph);
         ggml_free(ctx_graph);
+    }
+
+    // Two ops with the same layout but srcs on different devices must not share a cached supports_op answer.
+    // ref: https://github.com/ggml-org/llama.cpp/pull/35679
+    {
+        ggml_backend_reg_t reg = ggml_backend_rpc_add_server(endpoint_c);
+        GGML_ASSERT(reg != nullptr);
+
+        ggml_context * ctx_src[2];
+        ggml_backend_buffer_t buffer_src[2];
+        ggml_tensor * sqr[2];
+        for (int i = 0; i < 2; i++) {
+            ggml_backend_buffer_type_t buft_src = ggml_backend_dev_buffer_type(ggml_backend_reg_dev_get(reg, i));
+            ctx_src[i] = ggml_init(params);
+            ggml_tensor * src = ggml_new_tensor_1d(ctx_src[i], GGML_TYPE_F32, 4);
+            buffer_src[i] = ggml_backend_alloc_ctx_tensors_from_buft(ctx_src[i], buft_src);
+            GGML_ASSERT(buffer_src[i] != nullptr);
+            sqr[i] = ggml_sqr(ctx_src[i], src);
+        }
+
+        for (int i = 0; i < 2; i++) {
+            for (int j = 0; j < 2; j++) {
+                GGML_ASSERT(ggml_backend_dev_supports_op(ggml_backend_reg_dev_get(reg, i), sqr[j]) == (i == j));
+            }
+        }
+
+        for (int i = 0; i < 2; i++) {
+            ggml_backend_buffer_free(buffer_src[i]);
+            ggml_free(ctx_src[i]);
+        }
     }
 
     ggml_free(ctx);
