@@ -10,6 +10,7 @@
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
+#include "server-trace.h"
 #include "mtmd-helper.h"
 
 
@@ -198,6 +199,9 @@ struct server_task {
     std::vector<raw_buffer> cli_files;
 
     server_task_type type;
+
+    // set if traces are on, see server-trace.h
+    server_trace_parent trace;
 
     // used by SERVER_TASK_TYPE_SLOT_SAVE, SERVER_TASK_TYPE_SLOT_RESTORE, SERVER_TASK_TYPE_SLOT_ERASE
     struct slot_action {
