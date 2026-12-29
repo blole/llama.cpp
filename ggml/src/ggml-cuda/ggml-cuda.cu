@@ -2,6 +2,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include "ggml-cuda/hub.cuh"
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common-arch.cuh"
 #include "ggml-cuda/common-context.cuh"
@@ -4441,6 +4442,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_free") == 0) {
         return (void *)ggml_backend_cuda_comm_free;
+    }
+    if (strcmp(name, "ggml_backend_hub_init") == 0) {
+        return (void *)ggml_backend_cuda_hub_init;
+    }
+    if (strcmp(name, "ggml_backend_hub_free") == 0) {
+        return (void *)ggml_backend_cuda_hub_free;
+    }
+    if (strcmp(name, "ggml_backend_hub_launch") == 0) {
+        return (void *)ggml_backend_cuda_hub_launch;
     }
     if (strcmp(name, "ggml_backend_comm_prof") == 0) {
         return (void *)ggml_backend_cuda_comm_prof;

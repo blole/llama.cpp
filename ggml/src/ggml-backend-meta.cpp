@@ -2319,7 +2319,10 @@ struct ggml_backend_meta_context {
     size_t                      n_subgraphs   = 0;
     uint64_t                    uid           = 0;
 
+    std::vector<size_t> start_order;
+
     void *                               comm_ctx       = nullptr;
+    ggml_backend_reg_t                   comm_reg       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
@@ -2340,17 +2343,30 @@ struct ggml_backend_meta_context {
         }
         name += ")";
 
-        if (n_devs > 1) {
-            ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
-                ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_init");
+        // the first backend may not know how to reduce with the others while a later one does (e.g. RPC with a local device)
+        for (size_t i = 0; i < n_devs && n_devs > 1 && comm_ctx == nullptr; i++) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[i]));
+            if (i > 0 && reg == ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[i - 1]))) {
+                continue;
+            }
+            ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_init");
             if (comm_init != nullptr) {
                 comm_ctx = comm_init(simple_backends.data(), simple_backends.size());
+                comm_reg = reg;
+            }
+        }
+        // start remote devices first: that only queues a message, while starting a local one keeps this thread busy
+        for (const bool remote : {true, false}) {
+            for (size_t i = 0; i < n_devs; i++) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[i]));
+                if ((strcmp(ggml_backend_reg_name(reg), "RPC") == 0) == remote) {
+                    start_order.push_back(i);
+                }
             }
         }
         if (comm_ctx != nullptr) {
             comm_allreduce = (ggml_backend_comm_allreduce_tensor_t)
-                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
-                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
+                ggml_backend_reg_get_proc_address(comm_reg, "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
             // the devices of a communicator are of the same backend (CUDA, HIP), which can submit to different devices from different threads
             const char * GGML_META_SUBMIT_THREADS = getenv("GGML_META_SUBMIT_THREADS");
@@ -2371,8 +2387,7 @@ struct ggml_backend_meta_context {
     ~ggml_backend_meta_context() {
         submit_threads.reset();
         if (comm_ctx != nullptr) {
-            ggml_backend_comm_free_t comm_free = (ggml_backend_comm_free_t) ggml_backend_reg_get_proc_address(
-                ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_configs[0].backend)), "ggml_backend_comm_free");
+            ggml_backend_comm_free_t comm_free = (ggml_backend_comm_free_t) ggml_backend_reg_get_proc_address(comm_reg, "ggml_backend_comm_free");
             GGML_ASSERT(comm_free != nullptr);
             comm_free(comm_ctx);
         }
@@ -3486,7 +3501,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 return status;
             }
         } else {
-            for (size_t j = 0; j < n_backends; j++) {
+            for (const size_t j : backend_ctx->start_order) {
                 const ggml_status status = submit_t::run(&submit, j);
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
