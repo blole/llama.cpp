@@ -36,8 +36,30 @@ struct socket_t {
     static socket_ptr connect(const char * host, int port);
 
 private:
+    friend struct dgram_link_t;
     struct impl;
     explicit socket_t(std::unique_ptr<impl> p);
+    std::unique_ptr<impl> pimpl;
+};
+
+// Swaps small messages with the peer of a connected socket as datagrams, which the network card and the kernel
+// pass on faster than a TCP stream. The messages are numbered, and a lost datagram is asked for again.
+struct dgram_link_t {
+    static constexpr size_t MAX_SIZE = 64*1464;
+
+    ~dgram_link_t();
+
+    // both sides must create one, over the same connection; nullptr if it does not work
+    static std::unique_ptr<dgram_link_t> create(socket_t & sock, bool first);
+
+    // sends one message of size bytes and receives the peer's message of the same number, which grows by one per call
+    bool exchange_data(const void * send_buf, void * recv_buf, size_t size);
+    // answers the peer's requests for lost datagrams; to be called often while there is nothing to exchange
+    void serve();
+
+private:
+    struct impl;
+    explicit dgram_link_t(std::unique_ptr<impl> p);
     std::unique_ptr<impl> pimpl;
 };
 

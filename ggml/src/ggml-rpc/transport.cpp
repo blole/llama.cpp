@@ -24,6 +24,7 @@
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <vector>
 
 #ifdef GGML_RPC_RDMA
 #  include <infiniband/verbs.h>
@@ -1159,6 +1160,190 @@ socket_ptr socket_t::connect(const char * host, int port) {
     LOG_DBG("[%s] connected to %s:%d\n", __func__, host, port);
     return socket_ptr(new socket_t(std::make_unique<impl>(sockfd)));
 }
+
+#ifdef __linux__
+
+struct dgram_link_t::impl {
+    static constexpr size_t   PAYLOAD   = 1464; // fits an MTU of 1500 with the header, UDP's and IP's
+    static constexpr int      N_HISTORY = 4;
+    static constexpr auto     RETRY     = std::chrono::microseconds(1000);
+
+    struct header_t {
+        uint32_t number;
+        uint16_t index; // of the datagram in its message
+        uint16_t type;  // 0: data, 1: request, followed by a mask of the wanted datagrams
+    };
+    static_assert(sizeof(header_t) == 8, "unexpected header size");
+
+    struct message_t {
+        uint32_t             number = 0;
+        size_t               size   = 0;
+        std::vector<uint8_t> data;
+    };
+
+    sockfd_t  fd     = -1;
+    uint32_t  number = 0;
+    message_t history[N_HISTORY];
+
+    ~impl() {
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+
+    static int count(size_t size) {
+        return (int) ((size + PAYLOAD - 1)/PAYLOAD);
+    }
+
+    void send_message(const message_t & m, uint64_t mask) {
+        header_t       headers[64];
+        struct iovec   iov[64][2];
+        struct mmsghdr msgs[64] = {};
+        int n = 0;
+        for (int i = 0; i < count(m.size); i++) {
+            if ((mask >> i & 1) == 0) {
+                continue;
+            }
+            headers[n] = { m.number, (uint16_t) i, 0 };
+            iov[n][0]  = { &headers[n], sizeof(header_t) };
+            iov[n][1]  = { (void *) (m.data.data() + i*PAYLOAD), std::min(PAYLOAD, m.size - i*PAYLOAD) };
+            msgs[n].msg_hdr.msg_iov    = iov[n];
+            msgs[n].msg_hdr.msg_iovlen = 2;
+            n++;
+        }
+        // what does not fit the socket's buffer is lost like any other datagram
+        for (int i = 0; i < n; ) {
+            const int k = sendmmsg(fd, msgs + i, n - i, 0);
+            if (k <= 0) {
+                break;
+            }
+            i += k;
+        }
+    }
+
+    // receives what is there: data of the current message goes to recv_buf, which may be null
+    void receive(uint8_t * recv_buf, size_t size, uint64_t & missing) {
+        uint8_t packet[sizeof(header_t) + PAYLOAD];
+        while (true) {
+            const ssize_t n = recv(fd, packet, sizeof(packet), MSG_DONTWAIT);
+            if (n < (ssize_t) sizeof(header_t)) {
+                return;
+            }
+            header_t h;
+            memcpy(&h, packet, sizeof(h));
+            const size_t n_data = (size_t) n - sizeof(h);
+            if (h.type == 1) {
+                const message_t & m = history[h.number % N_HISTORY];
+                if (m.number == h.number && m.size > 0 && n_data == sizeof(uint64_t)) {
+                    uint64_t mask;
+                    memcpy(&mask, packet + sizeof(h), sizeof(mask));
+                    send_message(m, mask);
+                }
+            } else if (recv_buf != nullptr && h.number == number && h.index < count(size) &&
+                       n_data == std::min(PAYLOAD, size - h.index*PAYLOAD)) {
+                memcpy(recv_buf + h.index*PAYLOAD, packet + sizeof(h), n_data);
+                missing &= ~(1ull << h.index);
+                if (missing == 0) {
+                    return;
+                }
+            }
+        }
+    }
+};
+
+dgram_link_t::dgram_link_t(std::unique_ptr<impl> p) : pimpl(std::move(p)) {}
+
+dgram_link_t::~dgram_link_t() = default;
+
+std::unique_ptr<dgram_link_t> dgram_link_t::create(socket_t & sock, bool first) {
+    struct sockaddr_in own  = {};
+    struct sockaddr_in peer = {};
+    socklen_t len = sizeof(own);
+    auto p = std::make_unique<impl>();
+    p->fd = socket(AF_INET, SOCK_DGRAM, 0);
+    uint8_t ok = getsockname(sock.pimpl->fd, (struct sockaddr *) &own, &len) == 0;
+    len = sizeof(peer);
+    ok = ok && getpeername(sock.pimpl->fd, (struct sockaddr *) &peer, &len) == 0;
+    const int buf_size = 4*1024*1024;
+    setsockopt(p->fd, SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size));
+    setsockopt(p->fd, SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size));
+    // the same addresses and ports as the connection's
+    ok = ok && bind(p->fd, (struct sockaddr *) &own, sizeof(own)) == 0 &&
+         ::connect(p->fd, (struct sockaddr *) &peer, sizeof(peer)) == 0;
+    uint8_t peer_ok = 0;
+    if (!sock.exchange_data(&ok, &peer_ok, 1, first) || !ok || !peer_ok) {
+        return nullptr;
+    }
+    return std::unique_ptr<dgram_link_t>(new dgram_link_t(std::move(p)));
+}
+
+bool dgram_link_t::exchange_data(const void * send_buf, void * recv_buf, size_t size) {
+    impl & p = *pimpl;
+    if (size == 0 || size > MAX_SIZE) {
+        return false;
+    }
+    p.number++;
+    impl::message_t & m = p.history[p.number % impl::N_HISTORY];
+    m.number = p.number;
+    m.size   = size;
+    if (m.data.size() < size) {
+        m.data.resize(size);
+    }
+    memcpy(m.data.data(), send_buf, size);
+    p.send_message(m, ~0ull);
+
+    const int n = impl::count(size);
+    uint64_t missing = n == 64 ? ~0ull : (1ull << n) - 1;
+    auto last = std::chrono::steady_clock::now();
+    const auto start = last;
+    while (true) {
+        const uint64_t before = missing;
+        p.receive((uint8_t *) recv_buf, size, missing);
+        if (missing == 0) {
+            return true;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (missing != before) {
+            last = now;
+        } else if (now - last > impl::RETRY) {
+            // lost, or the peer is still computing its message and ignores this
+            uint8_t request[sizeof(impl::header_t) + sizeof(missing)];
+            const impl::header_t h = { p.number, 0, 1 };
+            memcpy(request, &h, sizeof(h));
+            memcpy(request + sizeof(h), &missing, sizeof(missing));
+            if (send(p.fd, request, sizeof(request), 0) < 0 && errno == ECONNREFUSED) {
+                return false;
+            }
+            last = now;
+            if (now - start > std::chrono::seconds(60)) {
+                return false;
+            }
+        }
+    }
+}
+
+void dgram_link_t::serve() {
+    uint64_t missing = 0;
+    pimpl->receive(nullptr, 0, missing);
+}
+
+#else
+
+struct dgram_link_t::impl {};
+
+dgram_link_t::dgram_link_t(std::unique_ptr<impl> p) : pimpl(std::move(p)) {}
+dgram_link_t::~dgram_link_t() = default;
+
+std::unique_ptr<dgram_link_t> dgram_link_t::create(socket_t &, bool) {
+    return nullptr;
+}
+bool dgram_link_t::exchange_data(const void *, void *, size_t) {
+    return false;
+}
+void dgram_link_t::serve() {
+}
+
+#endif // __linux__
 
 #ifdef _WIN32
 static std::mutex g_rpc_transport_mu;

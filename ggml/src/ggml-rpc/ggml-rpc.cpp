@@ -1838,6 +1838,10 @@ public:
     void start(socket_ptr sock, bool first) {
         peer = std::move(sock);
         is_first = first;
+        if (std::getenv("GGML_RPC_UDP") != nullptr) {
+            dgram = dgram_link_t::create(*peer, first);
+            LOG_INFO("%s: datagrams %s\n", __func__, dgram ? "on" : "failed");
+        }
         thread = std::thread([this] { work(); });
     }
 
@@ -1875,6 +1879,7 @@ private:
     ggml_backend_hub_launch_t launch   = nullptr;
     wire_t                    wire_small = WIRE_F32;
     socket_ptr                peer;
+    std::unique_ptr<dgram_link_t> dgram; // for messages it has room for
     bool                      is_first = false;
     std::thread               thread;
     std::atomic_bool          stop   = false;
@@ -1891,12 +1896,15 @@ private:
 #endif
     }
 
-    void wait(const volatile int * signals, int slot, int token) const {
+    void wait(const volatile int * signals, int slot, int token, bool serve = false) const {
         for (int i = 0; i < hub->n_devices; i++) {
             for (int b = 0; b < hub->n_blocks; b++) {
                 const volatile int * p = signals + ggml_backend_hub_signal(hub, slot, i, b);
-                while (*p != token) {
+                for (int spins = 1; *p != token; spins++) {
                     relax();
+                    if (serve && spins % 64 == 0) {
+                        dgram->serve();
+                    }
                 }
             }
         }
@@ -2000,6 +2008,9 @@ private:
                 if (stop) {
                     return;
                 }
+                if (dgram && spins % 64 == 0) {
+                    dgram->serve();
+                }
                 if (++spins % 64 == 0 && clock::now() - last > RPC_BUSY_SPIN_IDLE_TIME) {
                     std::this_thread::sleep_for(std::chrono::microseconds(50));
                 }
@@ -2012,7 +2023,7 @@ private:
             // the devices use BF16 where the socket uses 8 bits
             const wire_t   dev  = task.wire == WIRE_Q8 ? WIRE_BF16 : task.wire;
 
-            wait(hub->arrival, slot, token);
+            wait(hub->arrival, slot, token, dgram != nullptr);
             const auto t1 = clock::now();
             if (!failed) {
                 std::fill(sum.begin(), sum.begin() + n, 0.0f);
@@ -2021,7 +2032,10 @@ private:
                 }
                 const size_t size = encode(task.wire, send_buf.data(), sum.data(), n);
                 const auto t2 = clock::now();
-                if (!peer->exchange_data(send_buf.data(), recv_buf.data(), size, is_first)) {
+                const bool ok = dgram && size <= dgram_link_t::MAX_SIZE ?
+                    dgram->exchange_data(send_buf.data(), recv_buf.data(), size) :
+                    peer->exchange_data(send_buf.data(), recv_buf.data(), size, is_first);
+                if (!ok) {
                     // the devices must not wait for ever; the next reduction reports it
                     failed = true;
                 }
