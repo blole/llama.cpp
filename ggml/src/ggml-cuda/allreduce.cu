@@ -12,6 +12,9 @@
 #include <cstring>
 #include <limits>
 
+// here rather than in common.cuh, since a change there recompiles every CUDA file
+#define GGML_CUDA_CC_MAXWELL 500
+
 // ---------------------------------------------------------------------------
 // AllReduce for tensor-parallel inference across two or more GPUs (CUDA or
 // ROCm/HIP).
