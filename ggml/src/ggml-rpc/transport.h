@@ -15,12 +15,18 @@ struct socket_t {
 
     bool send_data(const void * data, size_t size);
     bool recv_data(void * data, size_t size);
+    // Sends and receives size bytes at the same time, which one side sending first would not. send_first
+    // breaks the tie where the transport can only do one of them at a time; it must differ between the sides.
+    bool exchange_data(const void * send_buf, void * recv_buf, size_t size, bool send_first);
     // Must be called at every message boundary: the RDMA transport coalesces
     // writes into fixed-size frames and posts the trailing partial frame only
     // here. No-op on TCP.
     bool flush();
 
-    socket_ptr accept();
+    socket_ptr accept(int timeout_ms = -1);
+
+    // spin for data for a while before sleeping, as waking up takes longer than a small message
+    void set_busy_poll(bool on);
 
     void get_caps(uint8_t * local_caps);
     void update_caps(const uint8_t * remote_caps);
