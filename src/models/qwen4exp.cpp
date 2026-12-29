@@ -919,6 +919,18 @@ public:
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
     }
 
+    // length of each token's cell list when its rows of K/V are gathered before the attention, 0 to not gather them
+    // for backends without flash attention over row lists: there every token would read the K/V of all n_kv cells.
+    // only for small batches (decode, drafts), as each token gets its own copy of its rows
+    static uint32_t gather_rows(const llama_cparams & cparams, const llama_ubatch & ubatch, uint32_t n_sel, uint32_t n_kv) {
+        // the probe of the fused top-k mask needs a graph with that op
+        if (!cparams.flash_attn || cparams.fused_kv_rows || cparams.auto_fkvr || cparams.auto_ftkm || !cparams.kv_offload_dir.empty()) {
+            return 0;
+        }
+        const uint32_t n_res = GGML_PAD(n_sel, 256);
+        return ubatch.n_tokens <= 64 && 2*n_res <= n_kv ? n_res : 0;
+    }
+
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
@@ -935,6 +947,7 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
+    uint32_t n_gather = 0; // see gather_rows
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -967,6 +980,10 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    // not in split mode tensor: the meta backend can't split the views that gather the rows
+    if (ggml_backend_dev_type(model.dev_layer(0)) != GGML_BACKEND_DEVICE_TYPE_META) {
+        inp->n_gather = llm_graph_input_kpool::gather_rows(cparams, ubatch, inp->n_sel, inp->n_kv);
+    }
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -1202,6 +1219,37 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         return sel;
     }
 
+    if (inp_kpool->n_gather > 0) {
+        GGML_ASSERT(sel_rows != nullptr);
+
+        const int64_t n_res = inp_kpool->n_gather;
+        const int64_t n_kv  = inp_kpool->n_kv;
+
+        ggml_tensor * idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs, ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens));
+        idx = ggml_concat(ctx0, ggml_reshape_2d(ctx0, idx, kpool*n_top_pool, n_tokens), inp_kpool->tail_idxs, 0);
+        const int64_t n_sel = idx->ne[0];
+        GGML_ASSERT(n_sel == inp_kpool->n_sel && n_sel <= n_res);
+
+        // the n_kv sentinel of the padded blocks and the missing tail cells is not a cell: read any, it is masked
+        idx = ggml_clamp(ctx0, ggml_cast(ctx0, idx, GGML_TYPE_F32), 0.0f, (float) (n_kv - 1));
+        *sel_rows = ggml_pad(ctx0, idx, n_res - n_sel, 0, 0, 0); // F32 [n_res, n_tokens]
+        cb(*sel_rows, "indexer_sel_rows", il);
+
+        // a picked block is live when visible: a visible score is a rectified sum >= 0, an invisible one is -inf
+        ggml_tensor * live = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
+        live = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live, 1.0f, 1.0f), 0.0f, 1.0f);
+        live = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
+        ggml_tensor * live_tail = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
+        live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) n_kv), 0.0f, 1.0f);
+        live = ggml_pad(ctx0, ggml_concat(ctx0, live, live_tail, 0), n_res - n_sel, 0, 0, 0);
+
+        // 1 -> 0, 0 -> below the range of F16, i.e. -inf
+        ggml_tensor * sel = ggml_cast(ctx0, ggml_scale_bias(ctx0, live, 1e6f, -1e6f), type_mask); // [n_res, n_tokens]
+        cb(sel, "indexer_sel", il);
+
+        return sel;
+    }
+
     if (cparams.fused_top_k_mask) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
@@ -1322,7 +1370,51 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur = nullptr;
-    if (sel_rows) {
+    if (sel_rows && sel_rows->type == GGML_TYPE_F32) {
+        // each token attends to a copy of its own rows of K/V, as a stream of its own
+        const int64_t n_res    = sel_rows->ne[0];
+        const int64_t n_tokens = sel_rows->ne[1];
+        const int64_t n_stream = k->ne[3];
+        const int64_t n_cells  = k->nb[3]/k->nb[2]; // of one stream
+        GGML_ASSERT(q->ne[2] == n_tokens && n_tokens % n_stream == 0);
+
+        ggml_tensor * rows = sel_rows;
+        if (n_stream > 1) {
+            // the cells are numbered within their stream
+            ggml_tensor * offs = ggml_arange(ctx0, 0.0f, (float) n_stream, 1.0f);
+            offs = ggml_reshape_3d(ctx0, ggml_scale(ctx0, offs, (float) n_cells), 1, 1, n_stream);
+            rows = ggml_add(ctx0, ggml_reshape_3d(ctx0, rows, n_res, n_tokens/n_stream, n_stream), offs);
+        }
+        rows = ggml_cast(ctx0, ggml_reshape_1d(ctx0, rows, n_res*n_tokens), GGML_TYPE_I32);
+
+        // the rows are copied as they are, quantized or not: ggml_get_rows of a quantized tensor would return F32
+        auto view_as = [&](ggml_tensor * t, ggml_type type, int64_t ne0, int64_t ne1, size_t offs) {
+            ggml_tensor * res = ggml_new_tensor_2d(ctx0, type, ne0, ne1);
+            res->view_src  = t->view_src ? t->view_src : t;
+            res->view_offs = (t->view_src ? t->view_offs : 0) + offs;
+            res->op        = GGML_OP_VIEW;
+            res->src[0]    = t;
+            return res;
+        };
+        auto gather = [&](ggml_tensor * t) {
+            const size_t row = t->nb[2];
+            GGML_ASSERT(row == ggml_row_size(t->type, t->ne[0]*t->ne[1]) && row % sizeof(float) == 0);
+            // up to the last used cell of the last stream
+            const int64_t n_rows = (n_stream - 1)*n_cells + t->ne[2];
+            ggml_tensor * res = ggml_get_rows(ctx0, view_as(t, GGML_TYPE_F32, row/sizeof(float), n_rows, 0), rows);
+            res = view_as(res, t->type, t->ne[0]*t->ne[1], n_res*n_tokens, 0);
+            return ggml_reshape_4d(ctx0, res, t->ne[0], t->ne[1], n_res, n_tokens);
+        };
+        k = gather(k);
+        v = gather(v);
+        cb(k, "k_qsa", il);
+        cb(v, "v_qsa", il);
+
+        sel = ggml_reshape_4d(ctx0, sel, n_res, 1, 1, n_tokens);
+        cb(sel, "kq_mask_qsa", il);
+
+        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+    } else if (sel_rows) {
         // one slice per group of tokens over the group's list of cells, K/V are shared by the slices
         const int64_t n_group  = sel->ne[1]/sel_rows->ne[1];
         const int64_t n_tokens = q->ne[2];
