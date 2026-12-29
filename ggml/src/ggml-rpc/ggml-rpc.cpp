@@ -1999,6 +1999,8 @@ private:
         const int prof_every = std::getenv("GGML_RPC_PROF") ? atoi(std::getenv("GGML_RPC_PROF")) : 0;
         double prof[4] = {};
         int    prof_n  = 0;
+        int    prof_late = 0;
+        double prof_big  = 0;
         using clock = std::chrono::steady_clock;
         auto us = [](clock::time_point a, clock::time_point b) { return std::chrono::duration<double, std::micro>(b - a).count(); };
 
@@ -2047,10 +2049,11 @@ private:
                 decode_add(task.wire, sum.data(), recv_buf.data(), n);
                 encode(dev, hub->result + slot*hub->slot_bytes, sum.data(), n);
                 if (prof_every > 0 && n <= 8192) {
-                    prof[0] += us(last, t0); prof[1] += us(t0, t1); prof[2] += us(t2, t3); prof[3] += us(t1, t2) + us(t3, clock::now());
+                    prof[0] += us(last, t0); prof_late += us(last, t0) > 5.0; prof_big += us(last, t0) > 1000.0 ? us(last, t0) : 0.0; prof[1] += us(t0, t1); prof[2] += us(t2, t3); prof[3] += us(t1, t2) + us(t3, clock::now());
                     if (++prof_n == prof_every) {
-                        fprintf(stderr, "RPCPROF hub %s: launch %.1f devices %.1f exchange %.1f sums %.1f us, %d numbers\n", is_first ? "server" : "client",
-                                prof[0]/prof_n, prof[1]/prof_n, prof[2]/prof_n, prof[3]/prof_n, n);
+                        fprintf(stderr, "RPCPROF hub %s: launch %.1f devices %.1f exchange %.1f sums %.1f us, %d numbers; launched late %d of %d, in gaps over 1 ms %.1f\n", is_first ? "server" : "client",
+                                prof[0]/prof_n, prof[1]/prof_n, prof[2]/prof_n, prof[3]/prof_n, n, prof_late, prof_n, prof_big/prof_n);
+                        prof_late = 0; prof_big = 0;
                         std::fill(prof, prof + 4, 0.0);
                         prof_n = 0;
                     }
