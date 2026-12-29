@@ -1749,6 +1749,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 // small ubatches that do not read the cache run the host experts on the CPU, which does not work with split biases:
                 // the cache must hold the experts of every small ubatch
                 size_t moe_cache_size = dc.moe_cache_size*host_experts_scale(arch);
+                const size_t moe_cache_host_size = dc.moe_cache_host_size*host_experts_scale(arch);
                 if (dc.experts && arch == LLM_ARCH_OPENAI_MOE && dc.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
                     if (dc.moe_cache_size == 0) {
                         continue;
@@ -1784,7 +1785,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
-                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, moe_cache_size, dc.moe_cache_cpu_share, dc.moe_cache_host_size);
+                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, moe_cache_size, dc.moe_cache_cpu_share, moe_cache_host_size);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
@@ -1881,7 +1882,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         GGML_ASSERT(file != nullptr);
 
                         {
-                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, moe_cache_size, dc.moe_cache_cpu_share, dc.moe_cache_host_size);
+                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, moe_cache_size, dc.moe_cache_cpu_share, moe_cache_host_size);
                             const std::vector<float> logits_roundtrip = get_logits(
                                 model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode);
                             status_roundtrip = "\033[1;32mOK\033[0m";
