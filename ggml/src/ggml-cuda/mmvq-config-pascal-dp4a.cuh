@@ -110,7 +110,7 @@ static constexpr __host__ __device__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_co
     CASE(GGML_TYPE_Q3_K,     64, 1, 2, 8, 2, 0, GGML_CUDA_MMVQ_K_DEFAULT);
 
     CASE(GGML_TYPE_Q4_K,     64, 1, 2, 1, 2, 0, GGML_CUDA_MMVQ_K_SMALL);
-    CASE(GGML_TYPE_Q4_K,     64, 1, 1, 1, 2, 0, GGML_CUDA_MMVQ_K_DEFAULT);
+    CASE(GGML_TYPE_Q4_K,     64, 1, 4, 1, 2, 0, GGML_CUDA_MMVQ_K_DEFAULT);
     CASE(GGML_TYPE_Q4_K,    128, 1, 2, 2, 2, 0, GGML_CUDA_MMVQ_K_DEFAULT);
     CASE(GGML_TYPE_Q4_K,    128, 1, 2, 3, 2, 0, GGML_CUDA_MMVQ_K_DEFAULT);
     CASE(GGML_TYPE_Q4_K,    128, 1, 2, 4, 2, 0, GGML_CUDA_MMVQ_K_DEFAULT);
