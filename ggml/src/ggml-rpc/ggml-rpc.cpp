@@ -389,7 +389,7 @@ static uint64_t fnv_hash(const uint8_t * data, size_t len, uint64_t hash = 0xcbf
     return hash;
 }
 
-// full layout of the op and its sources, without ids, addresses, names and buffers
+// full layout of the op and its sources with their buffer types, without ids, addresses and names
 // used as the cache key for both supports_op and get_alloc_size
 static uint64_t op_layout_key(const ggml_tensor * op) {
     struct op_layout_key_tensor {
