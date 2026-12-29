@@ -404,11 +404,13 @@ extern "C" {
         ggml_backend_sched_eval_callback cb_eval;
         void * cb_eval_user_data;
 
-        enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
-        enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
+        enum ggml_type type_k;   // data type for K cache [EXPERIMENTAL]
+        enum ggml_type type_v;   // data type for V cache [EXPERIMENTAL]
+        enum ggml_type type_act; // data type for activations: GGML_TYPE_F32, or GGML_TYPE_BF16 where the model and the devices support it (else F32) [EXPERIMENTAL]
 
         size_t        moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices by moe_cache_split, tensor_split, or free memory, 0 = disabled [EXPERIMENTAL]
         float         moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        size_t        moe_cache_host_size; // host RAM tier in bytes between the device cache and the model files, 0 = disabled [EXPERIMENTAL]
         const float * moe_cache_split;     // proportion of moe_cache_size for each device (size: llama_max_devices()), NULL = tensor_split or free memory [EXPERIMENTAL]
 
         // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
