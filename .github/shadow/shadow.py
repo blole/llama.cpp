@@ -52,11 +52,13 @@ MASTER = os.environ.get("MASTER_BRANCH", "master")
 CONTENTS = "shadow/contents.txt"
 # these stay as they are on master, whatever upstream has there
 OURS = [
+    ".github/build",
     ".github/shadow",
     ".github/workflows",
 ]
 # the workflows that run here; add one of upstream's to have it too
 KEPT = [
+    ".github/workflows/cuda.yml",
     ".github/workflows/shadow.yml",
 ]
 # a little under a day, so that the daily run always finds it old enough
