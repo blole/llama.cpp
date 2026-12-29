@@ -24,6 +24,7 @@ Its history is never rewritten.
 | Faster Q4_K times a few vectors on Maxwell | [17](https://github.com/blole/llama.cpp/pull/17) | not offered | always on |
 | RPC: check a tensor before summing into it | [22](https://github.com/blole/llama.cpp/pull/22) | [33996](https://github.com/ggml-org/llama.cpp/pull/33996) at 9266e11ff | always on |
 | Faster Q4_K times one vector on Pascal | [25](https://github.com/blole/llama.cpp/pull/25) | [35228](https://github.com/ggml-org/llama.cpp/pull/35228) at c22839c64 | always on |
+| Attention in whole numbers on Pascal | [27](https://github.com/blole/llama.cpp/pull/27) | [34201](https://github.com/ggml-org/llama.cpp/pull/34201) at 9053495dd | always on |
 
 ## Rules
 
