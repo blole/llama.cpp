@@ -11,6 +11,8 @@ on:
   # workflow_dispatch
   repository_dispatch:
     types: [cuda]
+  # also when it failed: one pull request that doesn't merge fails it, but
+  # shadow may have moved all the same
   workflow_run:
     workflows: [shadow]
     types: [completed]
@@ -37,7 +39,6 @@ concurrency:
 
 jobs:
   build:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     # the same Ubuntu, and so the same g++ and glibc, as the image it runs in
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -70,6 +71,8 @@ jobs:
           key: compiled-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: compiled-
       - run: ci/.github/build/build.sh "$WANTED"
+        env:
+          FRESH: ${{ github.event.client_payload.fresh }}
       - run: ci/.github/build/publish.sh ${{ github.event.client_payload.fresh && '-fresh' || '' }}
         env:
           GH_TOKEN: ${{ github.token }}
