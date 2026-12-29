@@ -96,6 +96,28 @@ def test_cache_disk_restart():
     assert len(cache_files()) == 1
 
 
+def test_cache_disk_restart_busy_slot():
+    # long enough to be still at it when the server is stopped
+    server.n_ctx = 16384
+    server.start()
+    stream = server.make_stream_request("POST", "/completion", data={
+        "prompt": PROMPT_A,
+        "n_predict": 16000,
+        "ignore_eos": True,
+        "stream": True,
+    })
+    next(stream)
+
+    # the prompt that was being answered is saved too
+    server.stop()
+    assert len(cache_files()) == 1
+
+    server.start()
+    timings = process_prompt(PROMPT_A + [7, 8, 9])
+    assert timings["cache_n"] >= len(PROMPT_A)
+    assert timings["prompt_n"] <= 3
+
+
 def test_cache_disk_partial_match():
     server.start()
     process_prompt(PROMPT_A)
