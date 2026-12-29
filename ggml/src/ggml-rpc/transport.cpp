@@ -1293,12 +1293,17 @@ bool dgram_link_t::exchange_data(const void * send_buf, void * recv_buf, size_t 
     p.number++;
     impl::message_t & m = p.history[p.number % impl::N_HISTORY];
     m.number = p.number;
-    m.size   = size;
-    if (m.data.size() < size) {
-        m.data.resize(size);
+    m.size   = send_buf != nullptr ? size : 0;
+    if (send_buf != nullptr) {
+        if (m.data.size() < size) {
+            m.data.resize(size);
+        }
+        memcpy(m.data.data(), send_buf, size);
+        p.send_message(m, ~0ull);
     }
-    memcpy(m.data.data(), send_buf, size);
-    p.send_message(m, ~0ull);
+    if (recv_buf == nullptr) {
+        return true;
+    }
 
     const int n = impl::count(size);
     uint64_t missing = n == 64 ? ~0ull : (1ull << n) - 1;

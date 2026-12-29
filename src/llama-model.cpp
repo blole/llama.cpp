@@ -1087,6 +1087,28 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
         const int64_t blck_size = ggml_blck_size(tc.tensor_axis_0->type);
         const float * tensor_split = ud->model->tensor_split();
+        // LLAMA_TS_FFN and LLAMA_TS_OUT: other shares for the feed-forward and output matrices (measuring only, thicket#673)
+        static const auto parse_split = [](const char * name) {
+            std::vector<float> res(llama_max_devices(), 0.0f);
+            const char * value = getenv(name);
+            size_t i = 0;
+            while (value != nullptr && *value != '\0' && i < res.size()) {
+                char * end;
+                res[i++] = strtof(value, &end);
+                value = *end == ',' ? end + 1 : end;
+            }
+            if (i == 0) {
+                res.clear();
+            }
+            return res;
+        };
+        static const std::vector<float> split_ffn = parse_split("LLAMA_TS_FFN");
+        static const std::vector<float> split_out = parse_split("LLAMA_TS_OUT");
+        if (!split_ffn.empty() && strstr(tensor->name, "ffn_") != nullptr) {
+            tensor_split = split_ffn.data();
+        } else if (!split_out.empty() && strcmp(tensor->name, "output.weight") == 0) {
+            tensor_split = split_out.data();
+        }
         std::vector<float> tensor_split_scan;
         tensor_split_scan.reserve(ud->n_devices);
         for (size_t j = 0; j < ud->n_devices; j++) {

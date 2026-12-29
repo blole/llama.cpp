@@ -52,7 +52,8 @@ struct dgram_link_t {
     // both sides must create one, over the same connection; nullptr if it does not work
     static std::unique_ptr<dgram_link_t> create(socket_t & sock, bool first);
 
-    // sends one message of size bytes and receives the peer's message of the same number, which grows by one per call
+    // sends one message of size bytes and receives the peer's message of the same number, which grows by one per call;
+    // one of the buffers can be null on both sides, where a message only goes one way
     bool exchange_data(const void * send_buf, void * recv_buf, size_t size);
     // answers the peer's requests for lost datagrams; to be called often while there is nothing to exchange
     void serve();

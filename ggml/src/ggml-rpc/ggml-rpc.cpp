@@ -1841,8 +1841,11 @@ public:
         thread = std::thread([this] { work(); });
     }
 
+    // which side has something to add to the sum
+    enum way_t { WAY_BOTH, WAY_HERE, WAY_PEER };
+
     // queues the reduction of the devices' tensors with the peer's
-    bool allreduce(ggml_backend_t * backends, ggml_tensor ** tensors) {
+    bool allreduce(ggml_backend_t * backends, ggml_tensor ** tensors, way_t way) {
         const int64_t ne   = ggml_nelements(tensors[0]);
         const wire_t  wire = ne >= 32768 ? WIRE_BF16 : wire_small;
         const int64_t max  = SLOT_BYTES/(wire == WIRE_F32 ? sizeof(float) : sizeof(uint16_t));
@@ -1853,7 +1856,7 @@ public:
             if (token > N_SLOTS) {
                 wait(hub->consumed, slot, token - N_SLOTS);
             }
-            tasks[slot] = { (int) std::min(max, ne - offset), wire };
+            tasks[slot] = { (int) std::min(max, ne - offset), wire, way };
             launch(hub, backends, tensors, offset, tasks[slot].count, wire == WIRE_F32 ? GGML_TYPE_F32 : GGML_TYPE_BF16, slot, token);
             n_launched.store(token, std::memory_order_release);
         }
@@ -1868,6 +1871,7 @@ private:
     struct task_t {
         int    count;
         wire_t wire;
+        way_t  way;
     };
 
     ggml_backend_hub        * hub      = nullptr;
@@ -1969,13 +1973,12 @@ private:
         }
     }
 
-    static size_t encode(wire_t wire, uint8_t * dst, const float * x, int n) {
+    static void encode(wire_t wire, uint8_t * dst, const float * x, int n) {
         switch (wire) {
-            case WIRE_F32:  memcpy(dst, x, n*sizeof(float)); return n*sizeof(float);
-            case WIRE_BF16: to_bf16((uint16_t *) dst, x, n); return n*sizeof(uint16_t);
-            case WIRE_Q8:   to_q8(dst, x, n);                return n + (n + Q8_BLOCK - 1)/Q8_BLOCK*sizeof(float);
+            case WIRE_F32:  memcpy(dst, x, n*sizeof(float)); break;
+            case WIRE_BF16: to_bf16((uint16_t *) dst, x, n); break;
+            case WIRE_Q8:   to_q8(dst, x, n);                break;
         }
-        return 0;
     }
     static void decode_add(wire_t wire, float * sum, const uint8_t * src, int n) {
         switch (wire) {
@@ -1985,7 +1988,22 @@ private:
         }
     }
 
+    static size_t encoded_size(wire_t wire, int n) {
+        return wire == WIRE_F32 ? n*sizeof(float) : wire == WIRE_BF16 ? n*sizeof(uint16_t) : n + (n + Q8_BLOCK - 1)/Q8_BLOCK*sizeof(float);
+    }
+
+    bool exchange(const uint8_t * send, uint8_t * recv, size_t size) {
+        if (dgram && size <= dgram_link_t::MAX_SIZE) {
+            return dgram->exchange_data(send, recv, size);
+        }
+        if (send != nullptr && recv != nullptr) {
+            return peer->exchange_data(send, recv, size, is_first);
+        }
+        return send != nullptr ? peer->send_data(send, size) && peer->flush() : peer->recv_data(recv, size);
+    }
+
     void work() {
+        peer->set_busy_poll(true);
         if (std::getenv("GGML_RPC_UDP") != nullptr) {
             // here, as the peer may start later
             dgram = dgram_link_t::create(*peer, is_first);
@@ -2026,27 +2044,35 @@ private:
             // the devices use BF16 where the socket uses 8 bits
             const wire_t   dev  = task.wire == WIRE_Q8 ? WIRE_BF16 : task.wire;
 
-            wait(hub->arrival, slot, token, dgram != nullptr);
+            if (task.way != WAY_PEER) {
+                wait(hub->arrival, slot, token, dgram != nullptr);
+            }
             const auto t1 = clock::now();
             if (!failed) {
-                std::fill(sum.begin(), sum.begin() + n, 0.0f);
-                for (int i = 0; i < hub->n_devices; i++) {
-                    decode_add(dev, sum.data(), hub->contrib[i] + slot*hub->slot_bytes, n);
+                size_t size = encoded_size(task.wire, n);
+                if (task.way != WAY_PEER) {
+                    std::fill(sum.begin(), sum.begin() + n, 0.0f);
+                    for (int i = 0; i < hub->n_devices; i++) {
+                        decode_add(dev, sum.data(), hub->contrib[i] + slot*hub->slot_bytes, n);
+                    }
+                    encode(task.wire, send_buf.data(), sum.data(), n);
                 }
-                const size_t size = encode(task.wire, send_buf.data(), sum.data(), n);
                 const auto t2 = clock::now();
-                const bool ok = dgram && size <= dgram_link_t::MAX_SIZE ?
-                    dgram->exchange_data(send_buf.data(), recv_buf.data(), size) :
-                    peer->exchange_data(send_buf.data(), recv_buf.data(), size, is_first);
-                if (!ok) {
+                const uint8_t * send = task.way != WAY_PEER ? send_buf.data() : nullptr;
+                uint8_t       * recv = task.way != WAY_HERE ? recv_buf.data() : nullptr;
+                if (!exchange(send, recv, size)) {
                     // the devices must not wait for ever; the next reduction reports it
                     failed = true;
                 }
                 const auto t3 = clock::now();
                 // both sides add the same rounded numbers, so that all devices get the same bits
                 std::fill(sum.begin(), sum.begin() + n, 0.0f);
-                decode_add(task.wire, sum.data(), send_buf.data(), n);
-                decode_add(task.wire, sum.data(), recv_buf.data(), n);
+                if (send != nullptr) {
+                    decode_add(task.wire, sum.data(), send, n);
+                }
+                if (recv != nullptr) {
+                    decode_add(task.wire, sum.data(), recv, n);
+                }
                 encode(dev, hub->result + slot*hub->slot_bytes, sum.data(), n);
                 if (prof_every > 0 && n <= 8192) {
                     prof[0] += us(last, t0); prof_late += us(last, t0) > 5.0; prof_big += us(last, t0) > 1000.0 ? us(last, t0) : 0.0; prof[1] += us(t0, t1); prof[2] += us(t2, t3); prof[3] += us(t1, t2) + us(t3, clock::now());
@@ -2271,7 +2297,9 @@ static bool comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tensors) {
 
 static bool comm_allreduce_hub(void * comm_ctx_v, ggml_tensor ** tensors) {
     rpc_comm_state & state = *(rpc_comm_state *) comm_ctx_v;
-    return state.hub->allreduce(&state.pairwise_backend, tensors);
+    // the client knows this from the tensor that it sent
+    const bool compute = (tensors[0]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    return state.hub->allreduce(&state.pairwise_backend, tensors, compute ? rpc_hub::WAY_BOTH : rpc_hub::WAY_PEER);
 }
 
 // What a rank can use besides the pairwise exchange. A communicator uses what all its ranks can.
@@ -3943,7 +3971,8 @@ static bool ggml_backend_rpc_comm_allreduce_tensor(void * comm_ctx_v, ggml_tenso
         if (has_hub) {
             std::vector<ggml_tensor *> locals(tensors, tensors + n_ranks);
             locals.erase(locals.begin() + comm_ctx->remote_idx);
-            RPC_STATUS_ASSERT(comm.state.hub->allreduce(comm_ctx->local_backends.data(), locals.data()));
+            const bool remote_compute = (tensors[comm_ctx->remote_idx]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+            RPC_STATUS_ASSERT(comm.state.hub->allreduce(comm_ctx->local_backends.data(), locals.data(), remote_compute ? rpc_hub::WAY_BOTH : rpc_hub::WAY_HERE));
             return true;
         }
         if (comm.state.pairwise_backend != local_backend) {
