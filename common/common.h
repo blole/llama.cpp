@@ -630,6 +630,7 @@ struct common_params {
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     size_t moe_cache_host_size = 0;     // host cache size in bytes for routed MoE experts read from the model files
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+    float  moe_cache_split[128] = {0};  // how the MoE cache size is distributed across the GPUs, all 0 = like the layers
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
     size_t moe_cache_fit_ram   = 0;     // RAM in bytes that the program fills after the load, moe_cache_fit leaves it out of the host cache (e.g. the prompt cache of the server)
 
