@@ -1324,16 +1324,16 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
-    // keeps the prompts for the next start, the idle slots included
+    // keeps the prompts for the next start, those in the slots included
     void flush_prompt_cache() {
         if (!prompt_cache || !prompt_cache->disk) {
             return;
         }
 
+        // the busy ones too: no decode is running here, so their state matches their tokens,
+        // and the client is likely to send the same prompt again
         for (auto & slot : slots) {
-            if (!slot.is_processing()) {
-                slot.prompt_save(*prompt_cache);
-            }
+            slot.prompt_save(*prompt_cache);
         }
 
         prompt_cache->flush_to_disk();
