@@ -2218,6 +2218,21 @@ bool llama_context::get_causal_attn() const {
     return cparams.causal_attn;
 }
 
+// with SPLIT_MODE_TENSOR each device has the logits of its own part of the vocabulary
+// a top-k gathers its result on every device, so the samplers after it run as they do on one device,
+//     while any other sampler would need all the logits in one place
+static bool sampler_supports_split_logits(const llama_sampler * sampler) {
+    for (int i = 0; i < llama_sampler_chain_n(sampler); ++i) {
+        const std::string name = llama_sampler_name(llama_sampler_chain_get(const_cast<llama_sampler *>(sampler), i));
+        // "?"-named samplers do nothing, "+" and "-" are added by backend_init
+        if (!name.empty() && name[0] == '?') {
+            continue;
+        }
+        return name == "top-k" || name == "+top-k";
+    }
+    return false;
+}
+
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
@@ -2225,10 +2240,10 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
-    if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+    if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && !sampler_supports_split_logits(sampler)) {
         static bool warned = false;
         if (!warned) {
-            LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
+            LLAMA_LOG_WARN("%s: backend sampling with SPLIT_MODE_TENSOR needs top-k as the first sampler; using CPU\n", __func__);
             warned = true;
         }
         if (sampling.samplers.count(seq_id) > 0) {
