@@ -3706,12 +3706,15 @@ static ggml_backend_dev_t ggml_backend_rpc_reg_get_device(ggml_backend_reg_t reg
 struct rpc_local_comm {
     std::shared_ptr<rpc_dispatcher> dispatcher;
     uint32_t                        device;
+    bool                            busy_spin = true;
     std::vector<ggml_backend_dev_t> devs;
     rpc_comm_state                  state;
 
     ~rpc_local_comm() {
         dispatcher->call<RPC_CMD_COMM_FREE>({ device });
-        dispatcher->busy_spin_release();
+        if (busy_spin) {
+            dispatcher->busy_spin_release();
+        }
     }
 };
 
@@ -3765,6 +3768,9 @@ static std::shared_ptr<rpc_local_comm> rpc_local_comm_get(const ggml_backend_rpc
     if ((backend_comms[0] & backend_comms[1] & RPC_COMM_CAN_USE_HUB) != 0) {
         comm->state.hub = std::move(hub);
         comm->state.hub->start(comm->state.peers[0], false);
+        // the commands are far ahead of the devices then, so there is no hurry to send them
+        comm->dispatcher->busy_spin_release();
+        comm->busy_spin = false;
     } else if (locals.size() > 1) {
         return nullptr;
     }

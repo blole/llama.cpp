@@ -1185,6 +1185,10 @@ struct dgram_link_t::impl {
     uint32_t  number = 0;
     message_t history[N_HISTORY];
 
+    // what came of the peer's next message while this side was not there yet
+    std::vector<uint8_t> early;
+    uint64_t             early_mask = 0;
+
     ~impl() {
         if (fd >= 0) {
             close(fd);
@@ -1246,6 +1250,10 @@ struct dgram_link_t::impl {
                 if (missing == 0) {
                     return;
                 }
+            } else if (h.number == number + 1 && h.index < 64) {
+                early.resize(dgram_link_t::MAX_SIZE);
+                memcpy(early.data() + h.index*PAYLOAD, packet + sizeof(h), n_data);
+                early_mask |= 1ull << h.index;
             }
         }
     }
@@ -1294,6 +1302,17 @@ bool dgram_link_t::exchange_data(const void * send_buf, void * recv_buf, size_t 
 
     const int n = impl::count(size);
     uint64_t missing = n == 64 ? ~0ull : (1ull << n) - 1;
+    for (int i = 0; i < n; i++) {
+        if (p.early_mask >> i & 1) {
+            const size_t offset = i*impl::PAYLOAD;
+            memcpy((uint8_t *) recv_buf + offset, p.early.data() + offset, std::min(impl::PAYLOAD, size - offset));
+            missing &= ~(1ull << i);
+        }
+    }
+    p.early_mask = 0;
+    if (missing == 0) {
+        return true;
+    }
     auto last = std::chrono::steady_clock::now();
     const auto start = last;
     while (true) {
