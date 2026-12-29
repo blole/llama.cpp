@@ -23,6 +23,12 @@ git fetch -q --filter=tree:0 origin "$1"
 git checkout -q FETCH_HEAD
 git log --oneline -1
 lap source
+mkdir -p ~/out
+git rev-parse HEAD >~/out/commit
+if [ -z "${FRESH:-}" ] && curl -sfILo /dev/null "https://github.com/$GITHUB_REPOSITORY/releases/download/builds/$(cat ~/out/commit).tar.gz"; then
+  echo "::notice::built already"
+  exit
+fi
 
 # as docker/llama-cpp.Dockerfile in thicket says why; -real: code for the two
 # cards alone, without PTX for later ones. Flash attention for the three types of
@@ -67,8 +73,6 @@ if [ $status -ne 0 ]; then
   exit $status
 fi
 
-mkdir -p ~/out
-git rev-parse HEAD >~/out/commit
 find build/bin -maxdepth 1 -type f -executable -exec cp -t ~/out {} +
 strip ~/out/{llama,ggml,test}-*
 # what the caches may not change
