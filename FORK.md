@@ -1,0 +1,37 @@
+# What this fork adds
+
+`master` is [upstream's](https://github.com/ggml-org/llama.cpp) plus the changes below, and it is what our machines run ([blole/thicket](https://github.com/blole/thicket) pins a commit of it).
+Its history is never rewritten.
+
+## Changes
+
+| What | Pull request here | Upstream | Turn it on with |
+|---|---|---|---|
+| Internal AllReduce on Pascal and Maxwell, and on any number of cards | [1](https://github.com/blole/llama.cpp/pull/1), [3](https://github.com/blole/llama.cpp/pull/3), [14](https://github.com/blole/llama.cpp/pull/14) | not offered | `GGML_CUDA_ALLREDUCE=internal`; by itself where NCCL can't start |
+| MoE cache in split mode tensor | [2](https://github.com/blole/llama.cpp/pull/2) | ideas from [33479](https://github.com/ggml-org/llama.cpp/pull/33479) | `--moe-cache-mib`, `--split-mode tensor` |
+| OpenTelemetry traces in llama-server | [4](https://github.com/blole/llama.cpp/pull/4) | not offered | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` |
+| Buffer type in the RPC `supports_op` cache key | [5](https://github.com/blole/llama.cpp/pull/5) | ours, open: [35679](https://github.com/ggml-org/llama.cpp/pull/35679) | always on |
+| RPC: subgraph boundaries, lockstep cache, protocol v13 | [6](https://github.com/blole/llama.cpp/pull/6) | [35331](https://github.com/ggml-org/llama.cpp/pull/35331) at 4e365a481 | always on; both ends must be the same build |
+| No pipeline parallelism for an MTP draft | [7](https://github.com/blole/llama.cpp/pull/7) | [33767](https://github.com/ggml-org/llama.cpp/pull/33767) at c7d814559 | always on |
+| Upload the next layer's experts ahead; uneven MoE cache | [8](https://github.com/blole/llama.cpp/pull/8) | [32066](https://github.com/ggml-org/llama.cpp/pull/32066), [33283](https://github.com/ggml-org/llama.cpp/pull/33283), adapted | `LLAMA_MOE_STAGE`, `--moe-cache-split` |
+| DFlash2 drafts in split mode tensor | [9](https://github.com/blole/llama.cpp/pull/9) | [35579](https://github.com/ggml-org/llama.cpp/pull/35579), adapted | `--spec-type draft-dflash2` |
+| Busy slots' prompts kept on shutdown | [12](https://github.com/blole/llama.cpp/pull/12) | not offered | `--cache-disk` |
+| Sums between local cards and an rpc-server's | [13](https://github.com/blole/llama.cpp/pull/13), [18](https://github.com/blole/llama.cpp/pull/18) | not offered | always on; `GGML_RPC_NO_COMM=1`, `GGML_RPC_NO_HUB=1` turn it off |
+| Qwen4: read only the picked parts of a long chat | [15](https://github.com/blole/llama.cpp/pull/15) | not offered | always on without an RTX card or over RPC |
+| Faster Q4_K times a few vectors on Maxwell | [17](https://github.com/blole/llama.cpp/pull/17) | not offered | always on |
+
+## Rules
+
+- **A change is one commit**, through a pull request against `master`, with its row in the table above.
+  Squash or rebase it, whichever.
+- **Dropping one** is a revert of its commit, and of its row.
+- **An upstream pull request that we take in** gets a branch `upstream-<number>`, a pull request here that says at which commit it was read, and its author as the commit's author.
+  Read it before anything runs: it comes from strangers.
+  It has to help our cards measurably, or fix a bug that we have, since every change here can conflict with upstream's.
+- **When upstream merges its own version**, ours goes: take upstream's side of the conflict, and remove the row.
+- **What we offer upstream** gets a branch of its own from upstream's `master`, never from this one.
+  Don't delete that branch, nor merge a pull request of it here, which deletes it: GitHub then closes the pull request upstream.
+  For now that is `rpc-supports-op-buft`.
+- **Upstream's `master` is merged in every day** by [upstream.yml](.github/workflows/upstream.yml).
+  When that conflicts, `master` stays as it was until somebody solves it, as [upstream.py](.github/upstream/upstream.py) says.
+- **Every commit of `master` is built** for our cards by [cuda.yml](.github/workflows/cuda.yml), as are pull requests from branches of this repository; `master-built` is the newest that compiled.
