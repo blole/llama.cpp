@@ -2,6 +2,7 @@
 #include "common-math.cuh"
 #include "convert.cuh"
 #include "hub.cuh"
+#include "ggml-backend-impl.h"
 
 #include <algorithm>
 #include <cstring>
