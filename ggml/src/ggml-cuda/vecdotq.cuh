@@ -303,6 +303,60 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
     return d3 * sumf;
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_PASCAL && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#define GGML_CUDA_MAXWELL_DOT
+// Maxwell has no byte dot product and converts bytes at a quarter of the rate of its 16 bit multiply-adds,
+// so work on pairs of 16 bit values instead: bytes 0 and 2 of a word, and bytes 1 and 3.
+static __device__ __forceinline__ uint32_t ggml_cuda_maxwell_sext_02(const uint32_t v) {
+    uint32_t r;
+    asm("prmt.b32 %0, %1, 0, 0xa280;" : "=r"(r) : "r"(v));
+    return r;
+}
+
+static __device__ __forceinline__ uint32_t ggml_cuda_maxwell_sext_13(const uint32_t v) {
+    uint32_t r;
+    asm("prmt.b32 %0, %1, 0, 0xb391;" : "=r"(r) : "r"(v));
+    return r;
+}
+
+static __device__ __forceinline__ int ggml_cuda_maxwell_mad2(const uint32_t a, const uint32_t b, int c) {
+    asm("{ .reg .b16 a0, a1, b0, b1;\n"
+        "mov.b32 {a0, a1}, %1;\n"
+        "mov.b32 {b0, b1}, %2;\n"
+        "mad.wide.s16 %0, a0, b0, %0;\n"
+        "mad.wide.s16 %0, a1, b1, %0;\n}"
+        : "+r"(c) : "r"(a), "r"(b));
+    return c;
+}
+
+// s8 is the sum of the 32 values of each q8_1 block times its scale, which 4 threads share.
+static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_maxwell(
+    const int * __restrict__ v, const int * __restrict__ u, const uint8_t * __restrict__ sc,
+    const uint8_t * __restrict__ m, const half2 & dm4, const float * __restrict__ d8, const float * __restrict__ s8) {
+
+    float sumf_d = 0.0f;
+    float sumf_m = 0.0f;
+
+#pragma unroll
+    for (int i = 0; i < QR4_K; ++i) {
+        const uint32_t v0 = (uint32_t) v[0] >> (4*i);
+        const uint32_t v1 = (uint32_t) v[1] >> (4*i);
+
+        int dot = ggml_cuda_maxwell_mad2((v0 >> 0) & 0x000F000F, ggml_cuda_maxwell_sext_02(u[2*i+0]), 0);
+        dot     = ggml_cuda_maxwell_mad2((v0 >> 8) & 0x000F000F, ggml_cuda_maxwell_sext_13(u[2*i+0]), dot);
+        dot     = ggml_cuda_maxwell_mad2((v1 >> 0) & 0x000F000F, ggml_cuda_maxwell_sext_02(u[2*i+1]), dot);
+        dot     = ggml_cuda_maxwell_mad2((v1 >> 8) & 0x000F000F, ggml_cuda_maxwell_sext_13(u[2*i+1]), dot);
+
+        sumf_d += d8[i] * ((float) dot * sc[i]);
+        sumf_m += s8[i] * m[i];
+    }
+
+    const float2 dm4f = __half22float2(dm4);
+
+    return dm4f.x*sumf_d - dm4f.y*0.25f*sumf_m;
+}
+#endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_PASCAL && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
     const int * __restrict__ v, const int * __restrict__ u, const uint8_t * __restrict__ sc,
@@ -861,16 +915,30 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     const uint8_t * sc = (const uint8_t *)aux;
     const uint8_t * m  = sc + 2;
 
+#ifdef GGML_CUDA_MAXWELL_DOT
+    float s8[QR4_K];
+#endif // GGML_CUDA_MAXWELL_DOT
+
     for (int i = 0; i < QR4_K; ++i) {
         const block_q8_1 * bq8i = bq8_1 + bq8_offset + i;
+#ifdef GGML_CUDA_MAXWELL_DOT
+        const float2 ds8 = __half22float2(bq8i->ds);
+        d8[i] = ds8.x;
+        s8[i] = ds8.y;
+#else
         d8[i] = __low2float(bq8i->ds);
+#endif // GGML_CUDA_MAXWELL_DOT
 
         const int * q8 = (const int *)bq8i->qs + ((iqs/2)%4);
         u[2*i+0] = q8[0];
         u[2*i+1] = q8[4];
     }
 
+#ifdef GGML_CUDA_MAXWELL_DOT
+    return vec_dot_q4_K_q8_1_impl_maxwell(v, u, sc, m, bq4_K->dm, d8, s8);
+#else
     return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, bq4_K->dm, d8);
+#endif // GGML_CUDA_MAXWELL_DOT
 }
 
 template <int vdr>
