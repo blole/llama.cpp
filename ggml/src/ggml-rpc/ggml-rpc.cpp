@@ -1838,10 +1838,6 @@ public:
     void start(socket_ptr sock, bool first) {
         peer = std::move(sock);
         is_first = first;
-        if (std::getenv("GGML_RPC_UDP") != nullptr) {
-            dgram = dgram_link_t::create(*peer, first);
-            LOG_INFO("%s: datagrams %s\n", __func__, dgram ? "on" : "failed");
-        }
         thread = std::thread([this] { work(); });
     }
 
@@ -1990,6 +1986,11 @@ private:
     }
 
     void work() {
+        if (std::getenv("GGML_RPC_UDP") != nullptr) {
+            // here, as the peer may start later
+            dgram = dgram_link_t::create(*peer, is_first);
+            LOG_INFO("%s: datagrams %s\n", __func__, dgram ? "on" : "failed");
+        }
         std::vector<float>   sum(SLOT_BYTES/sizeof(uint16_t));
         std::vector<uint8_t> send_buf(SLOT_BYTES);
         std::vector<uint8_t> recv_buf(SLOT_BYTES);
