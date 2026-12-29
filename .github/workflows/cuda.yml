@@ -1,26 +1,35 @@
 # Builds any commit of this fork for our cards (blole/thicket#674): the GTX
 # 1070 Ti (sm_61) and the Tesla M60 (sm_52), with CUDA 12, the last for both.
-# Start one with thicket's bin/llama-build.py; each new shadow gets one by
-# itself. The binaries are <commit>.tar.gz in the release `builds`.
+# master and our own pull requests get a build by themselves; start any other
+# with thicket's bin/llama-build.py. The binaries are <commit>.tar.gz in the
+# release `builds`.
 name: cuda
 # bin/llama-build.py finds the run by the commit
-run-name: cuda ${{ github.event.client_payload.commit || inputs.commit || 'shadow' }}
+run-name: cuda ${{ github.event.client_payload.commit || inputs.commit || github.event.pull_request.head.sha || 'master' }}
 
 on:
   # needs only the right to write contents, which our agents have, unlike
   # workflow_dispatch
   repository_dispatch:
     types: [cuda]
-  # also when it failed: one pull request that doesn't merge fails it, but
-  # shadow may have moved all the same
+  # nothing that doesn't reach the programs
+  pull_request: &programs
+    branches: [master]
+    paths:
+      - "**"
+      - "!.github/upstream/**"
+      - "!.github/workflows/upstream.yml"
+      - "!FORK.md"
+  push: *programs
+  # what that pushes to master starts nothing by itself
   workflow_run:
-    workflows: [shadow]
+    workflows: [upstream]
     types: [completed]
   workflow_dispatch:
     inputs:
       commit:
         description: commit, branch or tag
-        default: shadow
+        default: master
 
 permissions:
   contents: write
@@ -35,15 +44,17 @@ env:
   NVCC_CACHE_LOG: /home/runner/nvcc-cache.log
 
 concurrency:
-  group: cuda ${{ github.event.client_payload.commit || inputs.commit || 'shadow' }}
+  group: cuda ${{ github.event.client_payload.commit || inputs.commit || github.event.pull_request.head.sha || 'master' }}
 
 jobs:
   build:
+    # not strangers' pull requests: an agent reads those before anything runs
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # the same Ubuntu, and so the same g++ and glibc, as the image it runs in
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      WANTED: ${{ github.event.client_payload.commit || inputs.commit || 'shadow' }}
+      WANTED: ${{ github.event.client_payload.commit || inputs.commit || github.event.pull_request.head.sha || 'master' }}
     steps:
       # this workflow's own files; what is built is fetched below
       - uses: actions/checkout@v5

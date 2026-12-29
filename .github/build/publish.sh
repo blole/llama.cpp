@@ -19,9 +19,9 @@ else
 fi
 
 # what thicket's Renovate follows, so that it never pins one that isn't there
-if [ "$WANTED" = shadow ] && [ -z "${1:-}" ]; then
-  gh api --silent --method PATCH "repos/$GH_REPO/git/refs/heads/shadow-built" -f sha="$commit" -F force=true ||
-    gh api --silent "repos/$GH_REPO/git/refs" -f ref=refs/heads/shadow-built -f sha="$commit"
+if [ "$WANTED" = master ] && [ -z "${1:-}" ]; then
+  gh api --silent --method PATCH "repos/$GH_REPO/git/refs/heads/master-built" -f sha="$commit" -F force=true ||
+    gh api --silent "repos/$GH_REPO/git/refs" -f ref=refs/heads/master-built -f sha="$commit"
 fi
 
 # an image that was built keeps its programs, so old ones aren't needed

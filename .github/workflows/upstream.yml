@@ -1,0 +1,34 @@
+# Merges upstream's master into ours every day, and keeps upstream's own
+# workflows disabled (.github/upstream/upstream.py).
+name: upstream
+
+on:
+  schedule:
+    - cron: "40 4 * * *"
+  # right after a conflict was solved, to record that (see the script)
+  push:
+    branches: [master]
+    paths: [.github/upstream/solved]
+  workflow_dispatch:
+
+permissions:
+  # to disable workflows
+  actions: write
+  contents: write
+
+concurrency:
+  group: upstream
+
+jobs:
+  upstream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: master
+          fetch-depth: 0
+          filter: blob:none
+      - run: python3 .github/upstream/upstream.py
+        env:
+          GH_TOKEN: ${{ github.token }}
