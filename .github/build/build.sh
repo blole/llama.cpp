@@ -61,7 +61,7 @@ rm -f "$NVCC_CACHE_LOG"
 status=0
 # all the errors at once
 cmake --build build --target llama-server ggml-rpc-server llama-bench llama-perplexity \
-  test-llama-archs $(grep -qs test-backend-allreduce tests/CMakeLists.txt && echo test-backend-allreduce) \
+  test-backend-ops test-llama-archs $(grep -qs test-backend-allreduce tests/CMakeLists.txt && echo test-backend-allreduce) \
   -- -k 0 >build.log 2>&1 || status=$?
 lap compiled
 ccache -s | sed -n 1,4p
