@@ -15,8 +15,11 @@
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
 #  include <netdb.h>
+#  include <poll.h>
 #  include <unistd.h>
 #endif
+#include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -205,11 +208,16 @@ static_assert(sizeof(rdma_cm_caps) == RPC_CONN_CAPS_SIZE, "rdma_cm_caps must mat
 
 #endif // GGML_RPC_RDMA && !GGML_RPC_RDMA_APPLE
 
+#ifndef _WIN32
+static constexpr auto BUSY_POLL_TIME = std::chrono::milliseconds(100);
+#endif
+
 struct socket_t::impl {
     impl(sockfd_t fd, bool listen_side = false) : use_rdma(false), listen_side(listen_side), fd(fd) {}
     ~impl();
     bool send_data(const void * data, size_t size);
     bool recv_data(void * data, size_t size);
+    bool exchange_data(const void * send_buf, void * recv_buf, size_t size, bool send_first);
     bool flush();
     void get_caps(uint8_t * local_caps);
     void update_caps(const uint8_t * remote_caps);
@@ -241,6 +249,7 @@ struct socket_t::impl {
 #  endif
 #endif // GGML_RPC_RDMA
     bool     use_rdma;
+    bool     busy_poll = false;
     bool     listen_side;
     sockfd_t fd;
 };
@@ -843,6 +852,20 @@ bool socket_t::impl::recv_data(void * data, size_t size) {
     size_t bytes_recv = 0;
     while (bytes_recv < size) {
         size_t size_to_recv = std::min(size - bytes_recv, MAX_CHUNK_SIZE);
+#ifndef _WIN32
+        if (busy_poll) {
+            const auto t0 = std::chrono::steady_clock::now();
+            ssize_t n;
+            do {
+                n = recv(fd, (char *)data + bytes_recv, size_to_recv, MSG_DONTWAIT);
+            } while (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) &&
+                     std::chrono::steady_clock::now() - t0 < BUSY_POLL_TIME);
+            if (n > 0) {
+                bytes_recv += (size_t)n;
+                continue;
+            }
+        }
+#endif
         ssize_t n = recv(fd, (char *)data + bytes_recv, size_to_recv, 0);
         if (n < 0) {
             LOG_ERROR("recv failed (bytes_recv=%zu, size_to_recv=%zu)\n",
@@ -856,6 +879,49 @@ bool socket_t::impl::recv_data(void * data, size_t size) {
         bytes_recv += (size_t)n;
     }
     return true;
+}
+
+bool socket_t::impl::exchange_data(const void * send_buf, void * recv_buf, size_t size, bool send_first) {
+#ifndef _WIN32
+    if (!use_rdma) {
+        size_t bytes_sent = 0;
+        size_t bytes_recv = 0;
+        auto last = std::chrono::steady_clock::now();
+        while (bytes_sent < size || bytes_recv < size) {
+            ssize_t n_sent = 0;
+            ssize_t n_recv = 0;
+            if (bytes_sent < size) {
+                n_sent = send(fd, (const char *)send_buf + bytes_sent, std::min(size - bytes_sent, MAX_CHUNK_SIZE), MSG_DONTWAIT);
+                if (n_sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    LOG_ERROR("send failed (bytes_sent=%zu, size=%zu)\n", bytes_sent, size);
+                    return false;
+                }
+                bytes_sent += n_sent > 0 ? (size_t)n_sent : 0;
+            }
+            if (bytes_recv < size) {
+                n_recv = recv(fd, (char *)recv_buf + bytes_recv, std::min(size - bytes_recv, MAX_CHUNK_SIZE), MSG_DONTWAIT);
+                if (n_recv == 0 || (n_recv < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    LOG_ERROR("recv failed (bytes_recv=%zu, size=%zu)\n", bytes_recv, size);
+                    return false;
+                }
+                bytes_recv += n_recv > 0 ? (size_t)n_recv : 0;
+            }
+            if (n_sent > 0 || n_recv > 0) {
+                last = std::chrono::steady_clock::now();
+            } else if (std::chrono::steady_clock::now() - last > BUSY_POLL_TIME) {
+                struct pollfd pfd = {};
+                pfd.fd     = fd;
+                pfd.events = (short)((bytes_sent < size ? POLLOUT : 0) | (bytes_recv < size ? POLLIN : 0));
+                poll(&pfd, 1, -1);
+            }
+        }
+        return true;
+    }
+#endif
+    if (send_first) {
+        return send_data(send_buf, size) && flush() && recv_data(recv_buf, size);
+    }
+    return recv_data(recv_buf, size) && send_data(send_buf, size) && flush();
 }
 
 void socket_t::impl::get_caps(uint8_t * local_caps) {
@@ -970,6 +1036,14 @@ bool socket_t::recv_data(void * data, size_t size) {
     return pimpl->recv_data(data, size);
 }
 
+bool socket_t::exchange_data(const void * send_buf, void * recv_buf, size_t size, bool send_first) {
+    return pimpl->exchange_data(send_buf, recv_buf, size, send_first);
+}
+
+void socket_t::set_busy_poll(bool on) {
+    pimpl->busy_poll = on;
+}
+
 bool socket_t::flush() {
     return pimpl->flush();
 }
@@ -1007,7 +1081,23 @@ static bool set_reuse_addr(sockfd_t sockfd) {
     return ret == 0;
 }
 
-socket_ptr socket_t::accept() {
+socket_ptr socket_t::accept(int timeout_ms) {
+    if (timeout_ms >= 0) {
+#ifdef _WIN32
+        WSAPOLLFD pfd = {};
+        pfd.fd     = pimpl->fd;
+        pfd.events = POLLIN;
+        const int ready = WSAPoll(&pfd, 1, timeout_ms);
+#else
+        struct pollfd pfd = {};
+        pfd.fd     = pimpl->fd;
+        pfd.events = POLLIN;
+        const int ready = poll(&pfd, 1, timeout_ms);
+#endif
+        if (ready <= 0) {
+            return nullptr;
+        }
+    }
     auto client_socket_fd = ::accept(pimpl->fd, NULL, NULL);
     if (!is_valid_fd(client_socket_fd)) {
         return nullptr;
