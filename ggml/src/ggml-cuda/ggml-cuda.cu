@@ -538,6 +538,18 @@ static ggml_cuda_device_info ggml_cuda_init() {
     // configure logging to stdout
     // CUBLAS_CHECK(cublasLoggerConfigure(1, 1, 0, nullptr));
 
+    // Let the host thread sleep while it waits for a card, instead of keeping a core busy.
+    // The flag is per card, so it's set on each before the first stream.
+    const char * blocking_sync_env = getenv("GGML_CUDA_BLOCKING_SYNC");
+    if (blocking_sync_env != nullptr && atoi(blocking_sync_env) != 0) {
+        for (int id = 0; id < info.physical_device_count; ++id) {
+            CUDA_CHECK(cudaSetDevice(id));
+            CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync));
+        }
+        CUDA_CHECK(cudaSetDevice(0));
+        GGML_LOG_INFO("%s: waiting for the devices without a busy core (GGML_CUDA_BLOCKING_SYNC)\n", __func__);
+    }
+
     if (ggml_cuda_p2p_enabled()) {
         for (int id = 0; id < info.physical_device_count; ++id) {
             CUDA_CHECK(cudaSetDevice(id));
