@@ -812,7 +812,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             GGML_ASSERT(tensor->ne[axis] % d_inner == 0);
             return {{d_inner, uint32_t(tensor->ne[axis] / d_inner)}};
         }
-        if (is_nemochonk && hparams.is_recr(il)) {
+        if (is_nemochonk && hparams.is_recr(il) && tensor_name != "output.weight") {
             // GDP: q, then k and v once per Householder step; the values have a smaller head than q and k
             const int64_t  n_head = hparams.ssm_n_group;
             const int64_t  n_q    = hparams.ssm_d_state * n_head;
@@ -1006,7 +1006,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
                 return {granularity_head * hparams.n_embd_head_v_mla()};
             }
-        } else if (is_nemochonk && hparams.is_recr(il) && tensor_name.find(".ffn_") == std::string::npos) {
+        } else if (is_nemochonk && hparams.is_recr(il) && (tensor_name.find(".attn_") != std::string::npos ||
+                tensor_name.find(".ssm_") != std::string::npos || tensor_name.rfind("cache_", 0) == 0)) {
             // GDP: whole heads, as many as a block of the output projection needs
             const int64_t n_head     = hparams.ssm_n_group;
             const int64_t head_dim_v = hparams.ssm_d_inner / n_head;
