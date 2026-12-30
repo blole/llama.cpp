@@ -453,9 +453,10 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 #ifdef FATTN_TILE_KQ_INT8
 // True if this instantiation uses the INT8 K.Q path (compile time, one path is built).
 // It pays from 32 rows per block; indexed-bias and sparse variants read K through a row table.
+// Quantized K is staged as it is, which needs chunks of whole blocks: nbatch_K is a multiple of 32 for these head sizes.
 template <int DKQ, int ncols, bool bias_indexed, bool use_sparse, typename T_K>
 static constexpr __host__ __device__ bool ggml_cuda_fattn_tile_use_int8_kq() {
-    return std::is_same_v<T_K, half2> && !bias_indexed && !use_sparse && (DKQ >= 256 || ncols >= 32);
+    return (std::is_same_v<T_K, half2> || DKQ % 64 == 0) && !bias_indexed && !use_sparse && (DKQ >= 256 || ncols >= 32);
 }
 
 // Load one [nbatch_fa x nbatch_K] K chunk and quantise it to int8.
@@ -523,6 +524,61 @@ static __device__ __forceinline__ void flash_attn_tile_stage_K_q8(
         }
     }
 }
+
+// Same layout for K that is already quantized: q8_0 is copied, q4_0 is widened to int8.
+// K_b points to the first block of the chunk in row 0, stride_K is the number of blocks per row.
+template <int nwarps, int nbatch_fa, int nbatch_K, bool oob_check, typename T_K>
+static __device__ __forceinline__ void flash_attn_tile_stage_K_quant(
+        const T_K * const __restrict__ K_b,
+        int8_t    * const __restrict__ K_q8,
+        const int k_VKQ_0,
+        const int k_VKQ_sup,
+        const int stride_K) {
+    static_assert(std::is_same_v<T_K, block_q4_0> || std::is_same_v<T_K, block_q8_0>, "bad type");
+    static_assert(QK4_0 == 32 && QK8_0 == 32, "bad block size");
+    static_assert(nbatch_K % 32 == 0, "bad nbatch_K");
+
+    constexpr int nb32      = nbatch_K/32;
+    constexpr int stride_Kw = 8*nb32 + 1; // matches flash_attn_tile_stage_K_q8
+
+    half * const K_d = (half *) (K_q8 + 4*nbatch_fa*stride_Kw);
+
+    const int tid = threadIdx.y*WARP_SIZE + threadIdx.x;
+
+#pragma unroll
+    for (int g = tid/4; g < nbatch_fa*nb32; g += nwarps*WARP_SIZE/4) {
+        const int i = g / nb32; // KV row within the tile
+        const int b = g % nb32; // block within the chunk
+        const int j = tid % 4;  // 8-element slice within the block
+
+        int  words[2] = {0, 0};
+        half d        = __float2half(0.0f);
+
+        if (!oob_check || i < k_VKQ_sup) {
+            const T_K * x = K_b + int64_t(k_VKQ_0 + i)*stride_K + b;
+            if constexpr (std::is_same_v<T_K, block_q8_0>) {
+                ggml_cuda_memcpy_1<8, 2>(words, x->qs + 8*j);
+            } else {
+                // the low nibbles hold the first half of the block, the high ones the second
+                ggml_cuda_memcpy_1<8, 2>(words, x->qs + 8*(j % 2));
+#pragma unroll
+                for (int l = 0; l < 2; ++l) {
+                    words[l] = __vsub4((words[l] >> (4*(j/2))) & 0x0F0F0F0F, 0x08080808);
+                }
+            }
+            if (j == 0) {
+                d = x->d;
+            }
+        }
+
+        *(int *) (K_q8 + i*4*stride_Kw + 32*b + 8*j)     = words[0];
+        *(int *) (K_q8 + i*4*stride_Kw + 32*b + 8*j + 4) = words[1];
+
+        if (j == 0) {
+            K_d[i*nb32 + b] = d;
+        }
+    }
+}
 #endif // FATTN_TILE_KQ_INT8
 
 // Function that performs a single iteration in for the KQ matrix multiplication:
@@ -554,8 +610,10 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     if constexpr (use_int8_kq) {
         // The staging helper only exists where the arch macro does (the host pass has it off).
 #ifdef FATTN_TILE_KQ_INT8
-        static_assert(std::is_same_v<T_K, half2>, "the INT8 K.Q path quantises F16 K in the kernel");
-        if constexpr (nbatch_K > 0) {
+        if constexpr (!std::is_same_v<T_K, half2>) {
+            flash_attn_tile_stage_K_quant<nwarps, nbatch_fa, nbatch_K, oob_check>
+                (K_h2 + k_KQ_0/32, (int8_t *) KV_tmp, k_VKQ_0, k_VKQ_sup, stride_K2);
+        } else if constexpr (nbatch_K > 0) {
             flash_attn_tile_stage_K_q8<nwarps, nbatch_fa, nbatch_K, oob_check>
                 ((const half2 *) K_h2, (int8_t *) KV_tmp, k_KQ_0, k_VKQ_0, k_VKQ_sup, stride_K2);
         }
