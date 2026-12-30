@@ -1045,7 +1045,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv);
         ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, ff);
         ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, ff_exp);
-        ms.add_kv(LLM_KV_SSM_INNER_SIZE,        n_head*64);
+        // enough heads that every device gets some, and not a power of 2
+        ms.add_kv(LLM_KV_SSM_GROUP_COUNT,       uint32_t(12));
+        ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,    uint32_t(12));
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE,        uint32_t(12*64));
         ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT, uint32_t(3));
         ms.add_kv(LLM_KV_ROUTER_BIAS_SPACE,     "logit");
         ms.add_kv(LLM_KV_MOE_LATENT_SIZE,       n_embd/2);
