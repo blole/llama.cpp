@@ -292,9 +292,15 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
             const int vil = (vl[j] >> (2*i)) & 0x03030303;
             const int vih = ((vh[j] >> i) << 2) & 0x04040404;
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+            // (vil | vih) - 4 for each byte with an add and a xor, as a second dp4a costs more where it is emulated
+            const int vi = (int) (((uint32_t) (vil | vih) + 0x7C7C7C7Cu) ^ 0x80808080u);
+            sumi = ggml_cuda_dp4a(vi, u[vdr*i + j], sumi);
+#else
             // (vil | vih) - 4 for each byte, the - 4 is done by the second dp4a
             sumi = ggml_cuda_dp4a(vil | vih,  u[vdr*i + j], sumi); // SIMD dot product
             sumi = ggml_cuda_dp4a(0xFCFCFCFC, u[vdr*i + j], sumi);
+#endif
         }
 
         sumf += d8[i] * (sumi * sc);
@@ -432,9 +438,15 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
             const int vil = (vl[j] >> (4*i)) & 0x0F0F0F0F;
             const int vih = ((vh[j] >> (4*i)) << 4) & 0x30303030;
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+            // (vil | vih) - 32 for each byte with an add and a xor, as a second dp4a costs more where it is emulated
+            const int vi = (int) (((uint32_t) (vil | vih) + 0x60606060u) ^ 0x80808080u);
+            sumi = ggml_cuda_dp4a(vi, u[vdr*i + j], sumi);
+#else
             // (vil | vih) - 32 for each byte, the - 32 is done by the second dp4a
             sumi = ggml_cuda_dp4a(vil | vih,  u[vdr*i + j], sumi); // SIMD dot product
             sumi = ggml_cuda_dp4a(0xE0E0E0E0, u[vdr*i + j], sumi);
+#endif
         }
 
         sumf += d8[i] * (sumi * sc);

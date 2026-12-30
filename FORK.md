@@ -23,6 +23,7 @@ Its history is never rewritten.
 | NemoChonk in split mode tensor, its recurrent layers too | [34](https://github.com/blole/llama.cpp/pull/34), [37](https://github.com/blole/llama.cpp/pull/37) | [35165](https://github.com/ggml-org/llama.cpp/pull/35165) at c6e14b69a, and our own part for the recurrent layers | `--split-mode tensor`; not with an MTP draft, which crashes |
 | Busy slots' prompts kept on shutdown | [12](https://github.com/blole/llama.cpp/pull/12) | not offered | `--cache-disk` |
 | Mixture-of-experts prompts through MMQ on Maxwell | [29](https://github.com/blole/llama.cpp/pull/29) | not offered | always on |
+| Faster 8-bit dot products on Maxwell | [48](https://github.com/blole/llama.cpp/pull/48) | from `avivsinai/llama.cpp` aafff7bc | always on |
 | Sums between local cards and an rpc-server's | [13](https://github.com/blole/llama.cpp/pull/13), [18](https://github.com/blole/llama.cpp/pull/18) | not offered | always on; `GGML_RPC_NO_COMM=1`, `GGML_RPC_NO_HUB=1` turn it off |
 | Faster writing with a quantized chat cache | [31](https://github.com/blole/llama.cpp/pull/31) | [35868](https://github.com/ggml-org/llama.cpp/pull/35868) at a1d25191b | always on |
 | Qwen4: read only the picked parts of a long chat | [15](https://github.com/blole/llama.cpp/pull/15) | not offered | always on without an RTX card or over RPC |
