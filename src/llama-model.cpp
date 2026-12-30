@@ -1006,7 +1006,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
                 return {granularity_head * hparams.n_embd_head_v_mla()};
             }
-        } else if (is_nemochonk && hparams.is_recr(il)) {
+        } else if (is_nemochonk && hparams.is_recr(il) && tensor_name.find(".ffn_") == std::string::npos) {
             // GDP: whole heads, as many as a block of the output projection needs
             const int64_t n_head     = hparams.ssm_n_group;
             const int64_t head_dim_v = hparams.ssm_d_inner / n_head;
