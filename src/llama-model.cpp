@@ -828,14 +828,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 if (tensor->ne[axis] == n_ch*n_conv) {
                     return {{n_q*n_conv, 1 + n_step}, {n_v*n_conv, n_step}};
                 }
-                // replay: [channels, window + pending] per cell
-                GGML_ASSERT(tensor->ne[axis] % n_ch == 0);
-                std::vector<std::pair<int64_t, uint32_t>> ret;
-                for (int64_t i = 0; i < tensor->ne[axis] / n_ch; i++) {
-                    ret.push_back({n_q, 1 + n_step});
-                    ret.push_back({n_v, n_step});
-                }
-                return ret;
+                // rs_replay: a row per column
+                GGML_ASSERT(tensor->ne[axis] == n_ch);
+                return {{n_q, 1 + n_step}, {n_v, n_step}};
             }
             for (const auto & [pattern, ne_s] : {
                     std::make_pair(&pattern_kv_weight,  tensor_name.find("attn_v") != std::string::npos ? n_v : n_q),
