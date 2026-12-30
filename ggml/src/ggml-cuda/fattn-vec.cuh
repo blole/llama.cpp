@@ -617,8 +617,46 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
 }
 
+#include "fattn-dp4a-sm61.cuh"
+
 template <int D, ggml_type type_K, ggml_type type_V>
 void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if constexpr (D == 256 &&
+            (type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1) &&
+            (type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q4_1)) {
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (cc == GGML_CUDA_CC_DP4A && !dst->src[5] && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
+            const ggml_tensor * Q    = dst->src[0];
+            const ggml_tensor * K    = dst->src[1];
+            const ggml_tensor * V    = dst->src[2];
+            const ggml_tensor * mask = dst->src[3];
+            float max_bias      = 0.0f;
+            float logit_softcap = 0.0f;
+            memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+            memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+            const int gqa_ratio = Q->ne[2] / K->ne[2];
+            bool kv_mask_aligned = mask && mask->ne[2] == 1 && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+            if (kv_mask_aligned) {
+                for (const ggml_tensor * t : {Q, K, V, mask}) {
+                    if (t == nullptr || ggml_is_quantized(t->type)) {
+                        continue;
+                    }
+                    for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+                        if (t->nb[i] % 16 != 0) {
+                            kv_mask_aligned = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            // One token at a time, by 4 heads that share their keys and values. With more tokens, or heads of 128, the kernel below is as fast or faster.
+            if (Q->ne[1] == 1 && gqa_ratio % 4 == 0 && kv_mask_aligned) {
+                ggml_cuda_flash_attn_ext_dp4a_sm61_launch<D, 1, 4, type_K, type_V>(ctx, dst, logit_softcap);
+                return;
+            }
+        }
+    }
+
     const ggml_tensor * KQV  = dst;
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
