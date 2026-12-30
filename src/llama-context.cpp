@@ -2099,6 +2099,9 @@ bool llama_context::h_nextn_dev_alloc() {
     if (h_nextn_backend == nullptr) {
         return fail("no device backend for the model output");
     }
+    if (ggml_backend_dev_type(h_nextn_dev_dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+        return fail("not supported with a tensor split");
+    }
 
     ggml_init_params params = {
         /*.mem_size   =*/ ggml_tensor_overhead(),
