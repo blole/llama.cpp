@@ -1061,6 +1061,10 @@ void ggml_cuda_mul_mat_vec_q(
 
     GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
 
+    if (!fusion && !ids && ggml_cuda_mul_mat_vec_fp32(ctx, src0, src1, dst)) {
+        return;
+    }
+
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     void          *  dst_d =                           dst->data;
 
