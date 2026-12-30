@@ -8,6 +8,7 @@ Its history is never rewritten.
 | What | Pull request here | Upstream | Turn it on with |
 |---|---|---|---|
 | Internal AllReduce on Pascal and Maxwell, and on any number of cards | [1](https://github.com/blole/llama.cpp/pull/1), [3](https://github.com/blole/llama.cpp/pull/3), [14](https://github.com/blole/llama.cpp/pull/14) | not offered | `GGML_CUDA_ALLREDUCE=internal`; by itself where NCCL can't start |
+| Sums inside a Tesla M60 (two GPUs on one board) go through its own switch | [39](https://github.com/blole/llama.cpp/pull/39) | not offered | by itself with the internal AllReduce, if the IOMMU is off; `GGML_CUDA_AR_BOARDS=0` turns it off |
 | MoE cache in split mode tensor | [2](https://github.com/blole/llama.cpp/pull/2) | ideas from [33479](https://github.com/ggml-org/llama.cpp/pull/33479) | `--moe-cache-mib`, `--split-mode tensor` |
 | Missing experts on the CPU beside the cards in split mode tensor | [30](https://github.com/blole/llama.cpp/pull/30) | not offered | `--moe-cache-cpu-share`, `--split-mode tensor` |
 | OpenTelemetry traces in llama-server | [4](https://github.com/blole/llama.cpp/pull/4) | not offered | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` |

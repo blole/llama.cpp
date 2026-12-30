@@ -8,9 +8,18 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string>
+
+#if defined(__linux__) && !defined(GGML_USE_HIP)
+#include <dirent.h>
+#include <limits.h>
+#include <stdlib.h>
+#define GGML_CUDA_AR_BOARDS
+#endif
 
 // here rather than in common.cuh, since a change there recompiles every CUDA file
 #define GGML_CUDA_CC_MAXWELL 500
@@ -43,6 +52,11 @@
 //     With more than two GPUs each one sums only its own slice of the tensor
 //     and the others fetch that sum, so that what a GPU receives stays below
 //     twice the tensor's size however many GPUs there are.
+//
+// Two GPUs on one board with a PCIe switch of its own, as on a Tesla M60, reach
+// each other's memory through that switch, much faster than host memory, whose
+// link they share.  Such pairs sum between themselves first and stage only the
+// board's sum through host memory, half of it each ("boards" below).
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
@@ -370,6 +384,179 @@ static __global__ void ggml_cuda_ar_scatter_kernel(
     }
 }
 
+#ifdef GGML_CUDA_AR_BOARDS
+// What one launch of the boards kernel needs to know.  A tensor has two halves.
+// Of two GPUs on one board each one owns a half, a GPU alone owns both.
+struct ggml_cuda_ar_boards {
+    const void * host[GGML_CUDA_MAX_DEVICES];
+    int        * arrival[GGML_CUDA_MAX_DEVICES];
+    int8_t       owns[GGML_CUDA_MAX_DEVICES];  // bit 0: first half, bit 1: second half
+    void       * inbox;        // in this GPU's memory, written by its mate
+    void       * inbox_mate;   // in the mate's memory, nullptr without a mate
+    int        * flags;        // two ints per block, next to the inbox
+    int        * flags_mate;
+    int          n;
+    int          rank;
+    bool         one_board;    // all GPUs are on one board: nothing goes through host memory
+};
+
+// Copies the vectors [begin, end) of ELEMS elements that belong to this block, the
+// same ones as "for (i = begin + gtid; i < end; i += gnt)" does over all its threads.
+// Neighbouring threads copy neighbouring bytes also when such a vector is wider than
+// one store: with gaps between them the stores don't leave the GPU as whole lines, and
+// writing to the mate is several times slower.
+template <int ELEMS, typename T>
+static __device__ __forceinline__ void ggml_cuda_ar_copy_block(T * dst, const T * src, int begin, int end) {
+    constexpr int STEP   = ggml_cuda_get_max_cpy_bytes() / sizeof(T);
+    constexpr int STORES = ELEMS / STEP;
+    static_assert(ELEMS % STEP == 0, "whole stores only");
+    const int nt = blockDim.x;
+    for (int row = begin + blockIdx.x * nt; row < end; row += gridDim.x * nt) {
+        #pragma unroll
+        for (int k = 0; k < STORES; ++k) {
+            const int j = row * STORES + k * nt + threadIdx.x;
+            if (j < end * STORES) {
+                ggml_cuda_memcpy_1<STEP * sizeof(T)>(dst + j * STEP, src + j * STEP);
+            }
+        }
+    }
+}
+
+// Chunked kernel AllReduce with boards of two GPUs:
+//   1. Mates send each other their contribution to the half that the other owns.
+//   2. The owner of a half adds its own and stages the board's sum in host memory.
+//   3. The owners of the same half on all boards sum those, in the order of the
+//      ranks and from T_wire, so that the results are bit-equivalent.
+//   4. Mates send each other the finished halves.
+// Per link to the host the tensor goes out once and comes in (boards - 1) times.
+// Mates send T_dst, as their link is fast: with T_wire every step would round
+// once more.  Only the boards' sums are rounded, so this is closer to the exact
+// sum than the kernels above.
+// The signals work like those of the kernels above, between mates in GPU memory.
+// count must be a multiple of the vector size.
+template <typename T_dst, typename T_wire>
+static __global__ void ggml_cuda_ar_boards_kernel(
+        T_dst *             buf,
+        T_wire *            host_mine,
+        ggml_cuda_ar_boards b,
+        int                 count,
+        int                 token) {
+    constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
+    constexpr int ARRIVAL_INTS  = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
+
+    const int nt        = blockDim.x;
+    const int gtid      = blockIdx.x * nt + threadIdx.x;
+    const int gnt       = gridDim.x * nt;
+    const int count_vec = count / ELEMS_PER_VEC;
+    const int mid       = count_vec / 2;
+    const int owns      = b.owns[b.rank];
+    const int slot      = blockIdx.x * ARRIVAL_INTS;
+    const bool mate     = b.inbox_mate != nullptr;
+    T_dst * const inbox      = static_cast<T_dst *>(b.inbox);
+    T_dst * const inbox_mate = static_cast<T_dst *>(b.inbox_mate);
+
+    // the owned part, and for a GPU with a mate the other one
+    const int own_begin   = owns & 1 ? 0 : mid;
+    const int own_end     = owns & 2 ? count_vec : mid;
+    const int other_begin = owns & 1 ? mid : 0;
+    const int other_end   = owns & 1 ? count_vec : mid;
+
+    if (mate) {
+        ggml_cuda_ar_copy_block<ELEMS_PER_VEC>(inbox_mate, buf, other_begin, other_end);
+        __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            ggml_cuda_ar_signal_set(b.flags_mate + slot, token);
+            __threadfence_system();
+            ggml_cuda_ar_wait(b.flags + slot, token);
+        }
+        __syncthreads();
+        __threadfence_system();
+    }
+
+    // This board's sum of the owned part, kept in buf.
+    for (int i = own_begin + gtid; i < own_end; i += gnt) {
+        const int off = i * ELEMS_PER_VEC;
+        if (mate) {
+            #pragma unroll
+            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                buf[off + k] = ggml_cuda_cast<T_dst>(ggml_cuda_cast<float>(buf[off + k]) + ggml_cuda_cast<float>(inbox[off + k]));
+            }
+        }
+        if (!b.one_board) {
+            T_wire wire[ELEMS_PER_VEC];
+            #pragma unroll
+            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                wire[k] = ggml_cuda_cast<T_wire>(buf[off + k]);
+            }
+            ggml_cuda_memcpy_1<sizeof(wire)>(&host_mine[off], wire);
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+
+    if (!b.one_board) {
+        if (threadIdx.x == 0) {
+            ggml_cuda_ar_signal_set(b.arrival[b.rank] + slot, token);
+            __threadfence_system();
+            for (int r = 0; r < b.n; ++r) {
+                if (r != b.rank && (b.owns[r] & owns)) {
+                    ggml_cuda_ar_wait(b.arrival[r] + slot, token);
+                }
+            }
+        }
+        __syncthreads();
+        __threadfence_system();
+
+        for (int i = own_begin + gtid; i < own_end; i += gnt) {
+            const int off  = i * ELEMS_PER_VEC;
+            const int part = i < mid ? 1 : 2;
+            float sum[ELEMS_PER_VEC];
+            bool  first = true;
+            for (int r = 0; r < b.n; ++r) {
+                if (!(b.owns[r] & part)) {
+                    continue;
+                }
+                T_wire wire[ELEMS_PER_VEC];
+                if (r == b.rank) {
+                    #pragma unroll
+                    for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                        wire[k] = ggml_cuda_cast<T_wire>(buf[off + k]);
+                    }
+                } else {
+                    ggml_cuda_memcpy_1<sizeof(wire)>(wire, static_cast<const T_wire *>(b.host[r]) + off);
+                }
+                #pragma unroll
+                for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                    const float v = ggml_cuda_cast<float>(wire[k]);
+                    sum[k] = first ? v : sum[k] + v;
+                }
+                first = false;
+            }
+            #pragma unroll
+            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                buf[off + k] = ggml_cuda_cast<T_dst>(sum[k]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (mate) {
+        ggml_cuda_ar_copy_block<ELEMS_PER_VEC>(inbox_mate, buf, own_begin, own_end);
+        __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            ggml_cuda_ar_signal_set(b.flags_mate + slot + 1, token);
+            __threadfence_system();
+            ggml_cuda_ar_wait(b.flags + slot + 1, token);
+        }
+        __syncthreads();
+        __threadfence_system();
+        ggml_cuda_ar_copy_block<ELEMS_PER_VEC>(buf, inbox, other_begin, other_end);
+    }
+}
+#endif // GGML_CUDA_AR_BOARDS
+
 // Combined load-convert-add kernel.  The peer's contribution arrives as T_src
 // (which may be a lower-precision type than T_dst when the BF16 round-trip is
 // active).  For bit-equivalence between the two GPUs, dst is first rounded
@@ -450,6 +637,15 @@ static constexpr size_t GGML_CUDA_AR_COPY_THRESHOLD_DEFAULT = 1024 * 1024; // 1 
 // the wire, from which more than two GPUs use the two-round kernel.  Measured on
 // four halves of Tesla M60s.  Override via GGML_CUDA_AR_SCATTER_THRESHOLD.
 static constexpr size_t GGML_CUDA_AR_SCATTER_THRESHOLD_DEFAULT = 48 * 1024;
+// Bytes on the wire from which pairs of GPUs on one board sum between themselves
+// first.  Override via GGML_CUDA_AR_BOARDS_THRESHOLD.  Measured on Tesla
+// M60s: 4 KB took 17 instead of 15 us on two halves of one, 29 instead of 22 on four.
+static constexpr size_t GGML_CUDA_AR_BOARDS_THRESHOLD_DEFAULT = 8 * 1024;
+// Per link to the host the boards take in (boards - 1) times a tensor, the two
+// halves of a board with the two-round kernel and the copy-engine path less than
+// 4 times, and a GPU alone less than twice.  So large tensors only go by board
+// up to this many boards, and with no GPU alone.
+static constexpr int GGML_CUDA_AR_BOARDS_LARGE_MAX = 4;
 // Per-call CE chunk-size heuristic: chunk_bytes = clamp(nbytes / 4, MIN, MAX).
 // The /4 keeps ~4 chunks in flight at any moment (good D2H/H2D overlap with
 // the peer); the clamps cover the cases where nbytes/4 is too small (per-
@@ -547,6 +743,15 @@ struct ggml_cuda_ar_pipeline {
     // memory; CPU never reads/writes -- only the kernel and cudaMemset.
     // Use ggml_cuda_ar_arrival_ptr() to index.
     ggml_cuda_ar_host_mapping arrival;
+
+    // Pairs of GPUs on one board: the rank of the other one, or -1, and what it
+    // writes to in this GPU's memory, a ring of staging buffers with the flags
+    // behind them.
+    bool     boards;            // there is at least one such pair
+    bool     boards_large;      // that is also the fastest way for large tensors
+    size_t   boards_threshold;  // chunks of at least this many bytes on the wire go that way
+    int      mate[GGML_CUDA_MAX_DEVICES];
+    char   * inbox[GGML_CUDA_MAX_DEVICES];
 };
 
 // Base pointer for the (slot, rank) per-block token block.  The kernel adds
@@ -605,6 +810,112 @@ static void ggml_cuda_ar_wait_for_compute(
     CUDA_CHECK(cudaStreamWaitEvent(p->streams[rank], ev.app));
 }
 
+#ifdef GGML_CUDA_AR_BOARDS
+// The PCIe switch right above a GPU, or "" if it's in a slot of the host's.
+static std::string ggml_cuda_ar_switch(int device) {
+    char id[32] = {};
+    if (cudaDeviceGetPCIBusId(id, sizeof(id), device) != cudaSuccess) {
+        return "";
+    }
+    std::string path = std::string("/sys/bus/pci/devices/") + id;
+    std::transform(path.begin(), path.end(), path.begin(), [](unsigned char c) { return (char) tolower(c); });
+    char * real = realpath(path.c_str(), nullptr);
+    if (real == nullptr) {
+        return "";
+    }
+    path = real;
+    free(real);
+    // .../<port of the host>/<switch>/<port of the switch>/<GPU>
+    int devices = 0;
+    for (size_t at = path.find("/0000:"); at != std::string::npos; at = path.find("/0000:", at + 1)) {
+        devices++;
+    }
+    if (devices < 4) {
+        return "";
+    }
+    path.resize(path.rfind('/'));
+    path.resize(path.rfind('/'));
+    return path;
+}
+
+// An IOMMU refuses what a GPU sends to another one's memory: the copy never
+// ends, although CUDA reports that the GPUs can access each other.
+static bool ggml_cuda_ar_iommu() {
+    DIR * dir = opendir("/sys/class/iommu");
+    if (dir == nullptr) {
+        return false;
+    }
+    bool found = false;
+    while (const dirent * entry = readdir(dir)) {
+        found = found || entry->d_name[0] != '.';
+    }
+    closedir(dir);
+    return found;
+}
+
+// A chunk is at most buf_bytes in T_wire, and mates send T_dst, at most twice as wide.
+static size_t ggml_cuda_ar_inbox_slot_bytes(const ggml_cuda_ar_pipeline * p) {
+    return 2 * p->buf_bytes;
+}
+
+static size_t ggml_cuda_ar_inbox_bytes(const ggml_cuda_ar_pipeline * p) {
+    return GGML_CUDA_AR_POOL_SIZE * (ggml_cuda_ar_inbox_slot_bytes(p) + GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE);
+}
+
+static int * ggml_cuda_ar_inbox_flags(const ggml_cuda_ar_pipeline * p, int rank, int slot) {
+    return reinterpret_cast<int *>(p->inbox[rank] + GGML_CUDA_AR_POOL_SIZE * ggml_cuda_ar_inbox_slot_bytes(p) +
+        (size_t) slot * GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE);
+}
+
+// Find the pairs of GPUs on one board.  Without any, everything goes through host memory.
+static void ggml_cuda_ar_boards_init(ggml_cuda_ar_pipeline * p) {
+    if (ggml_cuda_ar_env_u64("GGML_CUDA_AR_BOARDS", 1) == 0) {
+        return;
+    }
+    std::string above[GGML_CUDA_MAX_DEVICES];
+    for (int i = 0; i < p->n_devices; ++i) {
+        above[i] = ggml_cuda_ar_switch(p->devices[i]);
+    }
+    int pairs = 0;
+    for (int i = 0; i < p->n_devices; ++i) {
+        for (int j = i + 1; j < p->n_devices && p->mate[i] < 0; ++j) {
+            int there = 0;
+            int back  = 0;
+            if (p->mate[j] >= 0 || above[i].empty() || above[i] != above[j] ||
+                cudaDeviceCanAccessPeer(&there, p->devices[i], p->devices[j]) != cudaSuccess ||
+                cudaDeviceCanAccessPeer(&back,  p->devices[j], p->devices[i]) != cudaSuccess || !there || !back) {
+                continue;
+            }
+            if (ggml_cuda_ar_iommu()) {
+                GGML_LOG_WARN("%s: GPUs %d and %d share a board, but the IOMMU keeps them from each other's memory; "
+                              "turning it off (VT-d) makes AllReduce faster\n", __func__, p->devices[i], p->devices[j]);
+                return;
+            }
+            p->mate[i] = j;
+            p->mate[j] = i;
+            pairs++;
+        }
+    }
+    bool ok = true;
+    for (int i = 0; i < p->n_devices && ok; ++i) {
+        if (p->mate[i] < 0) {
+            continue;
+        }
+        ggml_cuda_set_device(p->devices[i]);
+        const cudaError_t rc = cudaDeviceEnablePeerAccess(p->devices[p->mate[i]], 0);
+        ok = (rc == cudaSuccess || rc == cudaErrorPeerAccessAlreadyEnabled) &&
+            cudaMalloc(reinterpret_cast<void **>(&p->inbox[i]), ggml_cuda_ar_inbox_bytes(p)) == cudaSuccess &&
+            cudaMemset(p->inbox[i], 0, ggml_cuda_ar_inbox_bytes(p)) == cudaSuccess;
+    }
+    (void) cudaGetLastError();
+    p->boards       = ok && pairs > 0;
+    p->boards_large = p->boards && 2 * pairs == p->n_devices && pairs <= GGML_CUDA_AR_BOARDS_LARGE_MAX;
+    if (p->boards) {
+        GGML_LOG_INFO("%s: %d pair(s) of GPUs on one board sum directly\n", __func__, pairs);
+    }
+}
+#endif // GGML_CUDA_AR_BOARDS
+
 // ---------------------------------------------------------------------------
 // Init / free
 // ---------------------------------------------------------------------------
@@ -648,7 +959,9 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     p->scatter_threshold = ggml_cuda_ar_env_u64("GGML_CUDA_AR_SCATTER_THRESHOLD", GGML_CUDA_AR_SCATTER_THRESHOLD_DEFAULT);
     for (size_t i = 0; i < n_devices; ++i) {
         p->devices[i] = devices[i];
+        p->mate[i]    = -1;
     }
+    p->boards_threshold = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BOARDS_THRESHOLD", GGML_CUDA_AR_BOARDS_THRESHOLD_DEFAULT);
 
     // Per-device streams and event pools.
     for (size_t i = 0; i < n_devices; ++i) {
@@ -737,6 +1050,10 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         }
     }
 
+#ifdef GGML_CUDA_AR_BOARDS
+    ggml_cuda_ar_boards_init(p);
+#endif
+
     // Copy-engine path: pinned host staging + device scratch, sized for the
     // largest tensor we accept on this path (GGML_CUDA_AR_COPY_MAX_BYTES).
     // dev_tmp is single-buffered; cross-AR safety is enforced by an explicit
@@ -784,6 +1101,10 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
     for (int i = 0; i < p->n_devices; ++i) {
         p->host_buf[i].free();
         p->host_large[i].free();
+        if (p->inbox[i]) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaFree(p->inbox[i]));
+        }
         if (p->dev_tmp[i]) {
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaFree(p->dev_tmp[i]));
@@ -1159,7 +1480,9 @@ bool ggml_cuda_ar_allreduce(
     // Decide between copy-engine and chunked kernel paths based on the working
     // type's actual byte count.  No upper bound: copy_outer slices reductions
     // larger than copy_bytes into copy_bytes-sized pieces.
+    // The boards kernel beats the copy engine at all sizes.
     const bool use_copy_engine =
+        !p->boards_large &&
         p->copy_threshold > 0 &&
         nbytes >= p->copy_threshold;
 
@@ -1279,6 +1602,8 @@ bool ggml_cuda_ar_allreduce(
 
             const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
             const bool scatter = n > 2 && (n - 1) * chunk_elems * type_size >= p->scatter_threshold && chunk_elems * type_size % 16 == 0;
+            const bool boards = p->boards && chunk_elems * type_size >= p->boards_threshold && chunk_elems * type_size % 16 == 0 &&
+                (p->boards_large || (n - 1) * chunk_elems * type_size < 2 * p->scatter_threshold);
             const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
 
             ggml_cuda_ar_ranks ranks = {};
@@ -1287,6 +1612,17 @@ bool ggml_cuda_ar_allreduce(
                 ranks.host[i]    = p->host_buf[i].dev + (size_t) slot * p->buf_bytes;
                 ranks.arrival[i] = ggml_cuda_ar_arrival_ptr(p, slot, i);
             }
+
+#ifdef GGML_CUDA_AR_BOARDS
+            ggml_cuda_ar_boards on_boards = {};
+            on_boards.n         = n;
+            on_boards.one_board = n == 2 && p->boards;
+            for (int i = 0; i < n; ++i) {
+                on_boards.host[i]    = ranks.host[i];
+                on_boards.arrival[i] = ranks.arrival[i];
+                on_boards.owns[i]    = p->mate[i] < 0 ? 3 : i < p->mate[i] ? 1 : 2;
+            }
+#endif
 
             for (int i = 0; i < n; ++i) {
                 ranks.rank = i;
@@ -1304,8 +1640,28 @@ bool ggml_cuda_ar_allreduce(
                     CUDA_CHECK(cudaMemsetAsync(data, 0, chunk_dst_bytes, stream));
                 }
 
+#ifdef GGML_CUDA_AR_BOARDS
+                if (boards) {
+                    const int mate = p->mate[i];
+                    on_boards.rank       = i;
+                    on_boards.inbox      = mate < 0 ? nullptr : p->inbox[i]    + (size_t) slot * ggml_cuda_ar_inbox_slot_bytes(p);
+                    on_boards.inbox_mate = mate < 0 ? nullptr : p->inbox[mate] + (size_t) slot * ggml_cuda_ar_inbox_slot_bytes(p);
+                    on_boards.flags      = mate < 0 ? nullptr : ggml_cuda_ar_inbox_flags(p, i,    slot);
+                    on_boards.flags_mate = mate < 0 ? nullptr : ggml_cuda_ar_inbox_flags(p, mate, slot);
+                }
+#define LAUNCH_AR_BOARDS_KERNEL(T_dst, T_wire) \
+                if (boards) { \
+                    ggml_cuda_ar_boards_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
+                        reinterpret_cast<T_dst *>(data), \
+                        reinterpret_cast<T_wire *>(p->host_buf[i].dev + (size_t) slot * p->buf_bytes), \
+                        on_boards, static_cast<int>(chunk_elems), token); \
+                } else
+#else
+#define LAUNCH_AR_BOARDS_KERNEL(T_dst, T_wire)
+#endif
+
 #define LAUNCH_AR_KERNEL(T_dst, T_wire) \
-                if (scatter) { \
+                LAUNCH_AR_BOARDS_KERNEL(T_dst, T_wire) if (scatter) { \
                     ggml_cuda_ar_scatter_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
                         reinterpret_cast<T_dst *>(data), \
                         reinterpret_cast<T_wire *>(p->host_buf[i].dev + (size_t) slot * p->buf_bytes), \
@@ -1331,6 +1687,7 @@ bool ggml_cuda_ar_allreduce(
                 }
 
 #undef LAUNCH_AR_KERNEL
+#undef LAUNCH_AR_BOARDS_KERNEL
                 CUDA_CHECK(cudaGetLastError());
 
                 if (last_chunk) {
