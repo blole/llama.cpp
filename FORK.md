@@ -28,6 +28,7 @@ Its history is never rewritten.
 | Faster writing with a quantized chat cache | [31](https://github.com/blole/llama.cpp/pull/31) | [35868](https://github.com/ggml-org/llama.cpp/pull/35868) at a1d25191b | always on |
 | Qwen4: read only the picked parts of a long chat | [15](https://github.com/blole/llama.cpp/pull/15) | not offered | always on without an RTX card or over RPC |
 | Faster Q4_K times a few vectors on Maxwell | [17](https://github.com/blole/llama.cpp/pull/17) | not offered | always on |
+| K-quants times a few vectors in fp32 on Maxwell | [49](https://github.com/blole/llama.cpp/pull/49) | from `miminashi/llama.cpp-m10`, in part | always on; `GGML_CUDA_MMV_FP32=0` turns it off |
 | No abort on K-quant, NVFP4 and BF16 matrices on Maxwell | [46](https://github.com/blole/llama.cpp/pull/46) | converters from `tomeksmieci-lang/llama-QuadroM6000` 47b0764f | always on |
 | Attention in whole numbers on Pascal, also with a quantized cache | [27](https://github.com/blole/llama.cpp/pull/27) | [34201](https://github.com/ggml-org/llama.cpp/pull/34201) at 9053495dd, and our own part for the quantized cache | always on |
 | Faster writing in long chats on Pascal, for heads of 256 | [50](https://github.com/blole/llama.cpp/pull/50) | from `s1mply-parad0x1cal/llama-cpp-sm61-optimizations` v4, in part | always on |
