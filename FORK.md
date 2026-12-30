@@ -16,6 +16,7 @@ Its history is never rewritten.
 | Upload the next layer's experts ahead; uneven MoE cache | [8](https://github.com/blole/llama.cpp/pull/8) | [32066](https://github.com/ggml-org/llama.cpp/pull/32066), [33283](https://github.com/ggml-org/llama.cpp/pull/33283), adapted | `LLAMA_MOE_STAGE`, `--moe-cache-split` |
 | DFlash2 drafts in split mode tensor | [9](https://github.com/blole/llama.cpp/pull/9) | [35579](https://github.com/ggml-org/llama.cpp/pull/35579), adapted | `--spec-type draft-dflash2` |
 | Busy slots' prompts kept on shutdown | [12](https://github.com/blole/llama.cpp/pull/12) | not offered | `--cache-disk` |
+| Mixture-of-experts prompts through MMQ on Maxwell | [29](https://github.com/blole/llama.cpp/pull/29) | not offered | always on |
 | Sums between local cards and an rpc-server's | [13](https://github.com/blole/llama.cpp/pull/13), [18](https://github.com/blole/llama.cpp/pull/18) | not offered | always on; `GGML_RPC_NO_COMM=1`, `GGML_RPC_NO_HUB=1` turn it off |
 | Qwen4: read only the picked parts of a long chat | [15](https://github.com/blole/llama.cpp/pull/15) | not offered | always on without an RTX card or over RPC |
 | Faster Q4_K times a few vectors on Maxwell | [17](https://github.com/blole/llama.cpp/pull/17) | not offered | always on |
