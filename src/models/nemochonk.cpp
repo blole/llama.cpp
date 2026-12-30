@@ -391,9 +391,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
 
+    // [width, h, steps, n_tokens]: the first step, then all of them with its strides, so that -sm tensor
+    // sees that the heads are split and not the steps
+    auto view_steps = [&](ggml_tensor * a, int64_t offset, int64_t width, int64_t steps) {
+        auto * step = ggml_view_4d(ctx0, a, width, h, 1, n_tokens,
+                width*a->nb[0], width*h*a->nb[0], a->nb[1], offset*a->nb[0]);
+        return steps == 1 ? step : ggml_view_4d(ctx0, step, width, h, steps, n_tokens, step->nb[1], step->nb[2], step->nb[3], 0);
+    };
     auto part = [&](int64_t offset, int64_t width, int64_t steps) {
-        return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
-                width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
+        return view_steps(mixed, offset, width, steps);
     };
     auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
@@ -418,8 +424,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
             ggml_reshape_4d(ctx0, value, d, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
-            ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
-    out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
+            ggml_reshape_4d(ctx0, view_steps(beta, 0, 1, r), 1, h, t*r, s), state, il);
+    out = ggml_view_4d(ctx0, out, v, h, 1, n_tokens, out->nb[1], out->nb[2], r*out->nb[2], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);

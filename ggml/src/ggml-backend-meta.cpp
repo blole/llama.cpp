@@ -724,6 +724,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (src_ss[0].axis == src_ss[1].axis && src_ss[0].axis != concat_axis) {
             return src_ss[0];
         }
+        if (src_ss[0].axis == src_ss[1].axis && src_ss[0].axis >= 0 && src_ss[0].axis < GGML_MAX_DIMS) {
+            // each device concatenates its own slices, both sources have to be split in the same ratio (checked below)
+            return {concat_axis, {0}, {1}, 1};
+        }
         return handle_generic(src_ss, /*scalar_only =*/ true);
     };
 
@@ -845,6 +849,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (!ggml_is_permuted(tensor) && !ggml_is_permuted(tensor->src[0]) && axis >= 0 && axis < GGML_MAX_DIMS-1) {
             for (int dim = 0; dim < GGML_MAX_DIMS-1; dim++) {
                 if (tensor->nb[dim+1] == tensor->src[0]->nb[axis+1]) {
+                    // a singleton dimension cannot be split, the slices are in the one below it
+                    while (dim > 0 && tensor->ne[dim] == 1 && tensor->src[0]->ne[axis] != 1) {
+                        dim--;
+                    }
                     return {ggml_backend_meta_split_axis(dim), {0}, {1}, 1};
                 }
             }

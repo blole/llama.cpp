@@ -494,6 +494,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     static const std::regex pattern_ssm_dt          ("blk\\.\\d*\\.ssm_dt.bias");
     static const std::regex pattern_ssm_a           ("blk\\.\\d*\\.ssm_a");
+    static const std::regex pattern_gdp_a_norm      ("blk\\.\\d*\\.ssm_(a|norm)(\\.weight)?");
     static const std::regex pattern_ssm_alpha       ("blk\\.\\d*\\.ssm_alpha.weight");
     static const std::regex pattern_ssm_beta        ("blk\\.\\d*\\.ssm_beta.weight");
     static const std::regex pattern_ssm_beta_alpha  ("blk\\.\\d*\\.ssm_ba.weight");
@@ -656,22 +657,18 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 }
             }
             if (has_il_nc && hparams.is_recr(il_nc)) {
-                // GDP layers pack Q/K/V into a single conv1d input and stay mirrored.
-                if (std::regex_match(tensor_name, pattern_q_weight) ||
-                        std::regex_match(tensor_name, pattern_kv_weight) ||
-                        std::regex_match(tensor_name, pattern_attn_out_weight) ||
-                        std::regex_match(tensor_name, pattern_attn_gate_weight) ||
-                        std::regex_match(tensor_name, pattern_ssm_dt) ||
-                        std::regex_match(tensor_name, pattern_ssm_a) ||
-                        std::regex_match(tensor_name, pattern_ssm_alpha) ||
-                        std::regex_match(tensor_name, pattern_ssm_beta) ||
-                        std::regex_match(tensor_name, pattern_ssm_conv1d) ||
-                        std::regex_match(tensor_name, pattern_r_cache) ||
-                        std::regex_match(tensor_name, pattern_s_cache) ||
-                        std::regex_match(tensor_name, pattern_spk_cache) ||
-                        std::regex_match(tensor_name, pattern_spv_cache) ||
+                // GDP layers are split by heads, see get_split_segments
+                if (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_kv_weight) ||
+                        std::regex_match(tensor_name, pattern_attn_gate_weight) || std::regex_match(tensor_name, pattern_ssm_alpha) ||
+                        std::regex_match(tensor_name, pattern_ssm_beta) || std::regex_match(tensor_name, pattern_ssm_conv1d)) {
+                    return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
+                }
+                if (std::regex_match(tensor_name, pattern_attn_out_weight) || std::regex_match(tensor_name, pattern_ssm_dt) ||
+                        std::regex_match(tensor_name, pattern_gdp_a_norm) ||
+                        std::regex_match(tensor_name, pattern_r_cache) || std::regex_match(tensor_name, pattern_s_cache) ||
+                        std::regex_match(tensor_name, pattern_spk_cache) || std::regex_match(tensor_name, pattern_spv_cache) ||
                         std::regex_match(tensor_name, pattern_spgb_cache)) {
-                    return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                    return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
                 }
             } else if (has_il_nc && hparams.n_head_kv(il_nc) == 1) {
                 // MQA layers have a single KV head, so K/V projections and KV cache stay mirrored.
@@ -814,6 +811,44 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const int64_t d_inner = hparams.n_head(il) * hparams.n_embd_head_kda;
             GGML_ASSERT(tensor->ne[axis] % d_inner == 0);
             return {{d_inner, uint32_t(tensor->ne[axis] / d_inner)}};
+        }
+        if (is_nemochonk && hparams.is_recr(il)) {
+            // GDP: q, then k and v once per Householder step; the values have a smaller head than q and k
+            const int64_t  n_head = hparams.ssm_n_group;
+            const int64_t  n_q    = hparams.ssm_d_state * n_head;
+            const int64_t  n_v    = hparams.ssm_d_inner;
+            const uint32_t n_step = hparams.ssm_householder_count;
+            const int64_t  n_ch   = n_q + n_step*(n_q + n_v);
+            if (std::regex_match(tensor_name, pattern_ssm_conv1d)) {
+                GGML_ASSERT(tensor->ne[axis] == n_ch);
+                return {{n_q, 1 + n_step}, {n_v, n_step}};
+            }
+            if (std::regex_match(tensor_name, pattern_r_cache)) {
+                const int64_t n_conv = hparams.ssm_d_conv - 1;
+                if (tensor->ne[axis] == n_ch*n_conv) {
+                    return {{n_q*n_conv, 1 + n_step}, {n_v*n_conv, n_step}};
+                }
+                // replay: [channels, window + pending] per cell
+                GGML_ASSERT(tensor->ne[axis] % n_ch == 0);
+                std::vector<std::pair<int64_t, uint32_t>> ret;
+                for (int64_t i = 0; i < tensor->ne[axis] / n_ch; i++) {
+                    ret.push_back({n_q, 1 + n_step});
+                    ret.push_back({n_v, n_step});
+                }
+                return ret;
+            }
+            for (const auto & [pattern, ne_s] : {
+                    std::make_pair(&pattern_kv_weight,  tensor_name.find("attn_v") != std::string::npos ? n_v : n_q),
+                    std::make_pair(&pattern_ssm_beta,   n_head),
+                    std::make_pair(&pattern_spk_cache,  n_q),
+                    std::make_pair(&pattern_spv_cache,  n_q), // padded to the head size of the keys
+                    std::make_pair(&pattern_spgb_cache, n_head)}) {
+                if (std::regex_match(tensor_name, *pattern)) {
+                    GGML_ASSERT(tensor->ne[axis] % ne_s == 0);
+                    return {{ne_s, uint32_t(tensor->ne[axis] / ne_s)}};
+                }
+            }
+            return {{tensor->ne[axis], 1}};
         }
         // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
         // zonos3 has the qwen35 GDN layout, its attention layers have no fused qkv
@@ -971,7 +1006,19 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
                 return {granularity_head * hparams.n_embd_head_v_mla()};
             }
-        } else if (is_nemochonk && !hparams.is_recr(il) && hparams.n_head_kv(il) == 1) {
+        } else if (is_nemochonk && hparams.is_recr(il)) {
+            // GDP: whole heads, as many as a block of the output projection needs
+            const int64_t n_head     = hparams.ssm_n_group;
+            const int64_t head_dim_v = hparams.ssm_d_inner / n_head;
+            const int64_t n_head_g   = std::lcm(std::lcm(blck_size, int64_t(128)), head_dim_v) / head_dim_v;
+            std::vector<int64_t> ret;
+            for (const auto & [ne_s, nr_s] : segments) {
+                GGML_ASSERT(ne_s % n_head == 0);
+                ret.push_back(ne_s / n_head * n_head_g);
+                GGML_UNUSED(nr_s);
+            }
+            return ret;
+        } else if (is_nemochonk && hparams.n_head_kv(il) == 1) {
             // MQA layers replicate the single KV head, so Q and attn_output split per query head.
             const int64_t head_dim_k = hparams.n_embd_head_k(il);
             int64_t blck_size_perf = blck_size;
