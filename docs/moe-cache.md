@@ -79,5 +79,6 @@ From these runs it fits the upload and CPU speeds of the machine, then replays t
 |---|---|---|
 | `LLAMA_MOE_CACHE_WARMUP` | on | `0`: do not fill the cache with whole layers, front to back, when the context is created |
 | `LLAMA_MOE_CACHE_IN_GRAPH` | on, where it applies (see above) | `0`: look up the cache on the host for all ubatches |
+| `GGML_CUDA_CACHE_SIDE_STREAMS` | off on Pascal and Maxwell, on with newer cards | `0`, `1`: with the lookup within the graph, whether the copies run next to the other nodes on streams of their own, which makes the older cards launch every kernel slower |
 | `LLAMA_MOE_CACHE_DIRECT_IO` | by the model size and the RAM that the host tier leaves, see [Models larger than the RAM](#models-larger-than-the-ram) | `0`: always read through mmap; `1`: always use direct I/O for the unpinned experts |
 | `LLAMA_MOE_CACHE_TRACE` | unset | `<file>`: write the routing trace that `scripts/moe-cache-tune.py` replays; turns off the lookup within the graph |

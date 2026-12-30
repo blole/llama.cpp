@@ -667,6 +667,17 @@ static cudaStream_t cache_side_stream(ggml_cuda_internal_async & as, const int i
     return as.streams[i];
 }
 
+// Pascal and Maxwell launch every kernel of a graph several times slower once the graph uses more than one stream,
+// also if nothing is copied, so there the copies and the book ops stay on the stream of the graph
+// GGML_CUDA_CACHE_SIDE_STREAMS=0 or 1 overrides it
+static bool cache_use_side_streams(const ggml_backend_cuda_context & ctx) {
+    static const int env = [] {
+        const char * value = getenv("GGML_CUDA_CACHE_SIDE_STREAMS");
+        return value == nullptr || *value == '\0' ? -1 : (int) (atoi(value) != 0);
+    }();
+    return env >= 0 ? env != 0 : ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_VOLTA;
+}
+
 static void cache_join_fills(ggml_backend_cuda_context & ctx) {
     ggml_cuda_internal_async & as = *ctx.internal_async;
     for (int i = 0; i < std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS); ++i) {
@@ -692,9 +703,13 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
         }
     }
 
-    cudaStream_t side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
-    cache_stream_wait(as, side, ctx.stream());
-    as.fills.push_back(dst);
+    // on the stream of the graph the nodes after the copy wait for it anyway
+    cudaStream_t side = ctx.stream();
+    if (cache_use_side_streams(ctx)) {
+        side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
+        cache_stream_wait(as, side, ctx.stream());
+        as.fills.push_back(dst);
+    }
 
     // the result is the list, in place
     const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
@@ -746,9 +761,12 @@ static void ggml_cuda_internal_cache_book(ggml_backend_cuda_context & ctx, ggml_
 
     const cache_state st = cache_state_init(dst, nullptr, dst, dst->src[2], dst->src[3], dst->src[4], dst->src[5]);
 
-    cudaStream_t side = cache_side_stream(as, CUDA_CACHE_FILL_STREAMS);
-    cache_stream_wait(as, side, ctx.stream());
-    as.books.push_back(dst);
+    cudaStream_t side = ctx.stream();
+    if (cache_use_side_streams(ctx)) {
+        side = cache_side_stream(as, CUDA_CACHE_FILL_STREAMS);
+        cache_stream_wait(as, side, ctx.stream());
+        as.books.push_back(dst);
+    }
 
     const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
     ggml_cuda_kernel_launch(cache_book, launch_params, st, il);
