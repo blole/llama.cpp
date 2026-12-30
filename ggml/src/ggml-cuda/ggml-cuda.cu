@@ -2574,6 +2574,19 @@ struct ggml_cuda_op_prof {
         if (node != nullptr) {
             label = std::string(ggml_op_name(node->op)) + " " + node->name;
             label = label.substr(0, label.find_last_not_of("0123456789") + 1);
+            if (node->op == GGML_OP_MUL_MAT && strncmp(node->name, "node_", 5) == 0) {
+                // a product without a name: that of its matrix without the layer, with both sides' shapes
+                const ggml_tensor * m = node->src[0];
+                const ggml_tensor * x = node->src[1];
+                std::string name = m->name;
+                if (name.rfind("blk.", 0) == 0) {
+                    name = name.substr(name.find('.', 4) + 1);
+                }
+                char buf[256];
+                snprintf(buf, sizeof(buf), "MUL_MAT %s %s %dx%d by %dx%dx%d", name.c_str(), ggml_type_name(m->type),
+                    (int) m->ne[0], (int) m->ne[1], (int) x->ne[0], (int) x->ne[1], (int) (x->ne[2]*x->ne[3]));
+                label = buf;
+            }
         }
         labels.push_back(label);
     }
