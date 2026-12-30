@@ -9,6 +9,7 @@ Its history is never rewritten.
 |---|---|---|---|
 | Internal AllReduce on Pascal and Maxwell, and on any number of cards | [1](https://github.com/blole/llama.cpp/pull/1), [3](https://github.com/blole/llama.cpp/pull/3), [14](https://github.com/blole/llama.cpp/pull/14) | not offered | `GGML_CUDA_ALLREDUCE=internal`; by itself where NCCL can't start |
 | MoE cache in split mode tensor | [2](https://github.com/blole/llama.cpp/pull/2) | ideas from [33479](https://github.com/ggml-org/llama.cpp/pull/33479) | `--moe-cache-mib`, `--split-mode tensor` |
+| A CPU thread per card to launch its work in split mode tensor | [38](https://github.com/blole/llama.cpp/pull/38) | not offered | `GGML_META_SUBMIT_THREADS=1`; local cards only |
 | Missing experts on the CPU beside the cards in split mode tensor | [30](https://github.com/blole/llama.cpp/pull/30) | not offered | `--moe-cache-cpu-share`, `--split-mode tensor` |
 | OpenTelemetry traces in llama-server | [4](https://github.com/blole/llama.cpp/pull/4) | not offered | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` |
 | Buffer type in the RPC `supports_op` cache key | [5](https://github.com/blole/llama.cpp/pull/5) | ours, open: [35679](https://github.com/ggml-org/llama.cpp/pull/35679) | always on |
