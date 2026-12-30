@@ -15,6 +15,7 @@ Its history is never rewritten.
 | No pipeline parallelism for an MTP draft | [7](https://github.com/blole/llama.cpp/pull/7) | [33767](https://github.com/ggml-org/llama.cpp/pull/33767) at c7d814559 | always on |
 | Skip the empty part of each expert's tokens | [33](https://github.com/blole/llama.cpp/pull/33) | [35995](https://github.com/ggml-org/llama.cpp/pull/35995) at 64e69021e | always on |
 | Upload the next layer's experts ahead; uneven MoE cache | [8](https://github.com/blole/llama.cpp/pull/8) | [32066](https://github.com/ggml-org/llama.cpp/pull/32066), [33283](https://github.com/ggml-org/llama.cpp/pull/33283), adapted | `LLAMA_MOE_STAGE`, `--moe-cache-split` |
+| MoE cache without side streams on Pascal and Maxwell | [28](https://github.com/blole/llama.cpp/pull/28) | not offered | always on; `GGML_CUDA_CACHE_SIDE_STREAMS=1` turns it off |
 | DFlash2 drafts in split mode tensor | [9](https://github.com/blole/llama.cpp/pull/9) | [35579](https://github.com/ggml-org/llama.cpp/pull/35579), adapted | `--spec-type draft-dflash2` |
 | Busy slots' prompts kept on shutdown | [12](https://github.com/blole/llama.cpp/pull/12) | not offered | `--cache-disk` |
 | Mixture-of-experts prompts through MMQ on Maxwell | [29](https://github.com/blole/llama.cpp/pull/29) | not offered | always on |
