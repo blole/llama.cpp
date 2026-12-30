@@ -113,7 +113,10 @@ llama_memory_recurrent::llama_memory_recurrent(
         const int64_t n_embd_r   = this->rs_replay ? n_ch*(hparams.ssm_d_conv - 1 + n_pend) : hparams.n_embd_r();
 
         const uint32_t n_rows = mem_size * (this->rs_replay ? 1 : 1 + n_rs_seq);
-        ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows);
+        // delta products: the values have smaller heads than the keys, so the conv history gets a row per column. A split by
+        // heads (-sm tensor) is then the same few segments of a row for any n_pend
+        const int64_t n_col_r = this->rs_replay && n_steps > 1 ? n_embd_r/n_ch : 1;
+        ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, n_embd_r/n_col_r, n_rows*n_col_r);
         ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
         ggml_format_name(r, "cache_r_l%d", i);
         ggml_format_name(s, "cache_s_l%d", i);
@@ -803,6 +806,11 @@ size_t llama_memory_recurrent::total_size() const {
     return size;
 }
 
+size_t llama_memory_recurrent::r_size_cell(uint32_t il) const {
+    // rs_replay keeps one state plane, where a cell can have several rows
+    return rs_replay ? ggml_nbytes(r_l[il])/size : r_l[il]->nb[1];
+}
+
 size_t llama_memory_recurrent::size_r_bytes() const {
     size_t size_r_bytes = 0;
 
@@ -1007,7 +1015,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
         io.write(&r_type_i, sizeof(r_type_i));
 
         // Write row size of R tensor
-        const uint64_t r_size_row = r_l[il]->nb[1];
+        const uint64_t r_size_row = r_size_cell(il);
         io.write(&r_size_row, sizeof(r_size_row));
 
         // Write each logical cell row range. With pending recurrent rollback,
@@ -1252,7 +1260,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         // Read row size of key
         uint64_t r_size_row_ref;
         io.read(&r_size_row_ref, sizeof(r_size_row_ref));
-        const size_t r_size_row = r_l[il]->nb[1];
+        const size_t r_size_row = r_size_cell(il);
         if (r_size_row != r_size_row_ref) {
             LLAMA_LOG_ERROR("%s: mismatched r row size (%zu != %zu, layer %d)\n", __func__, r_size_row, (size_t) r_size_row_ref, il);
             return false;
@@ -1392,7 +1400,7 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
 
     for (uint32_t il = 0; il < n_layer; ++il) {
         if (r_l[il] != nullptr) {
-            const size_t r_size_row = r_l[il]->nb[1];
+            const size_t r_size_row = r_size_cell(il);
             ggml_backend_tensor_memset(r_l[il], 0, cell_head * r_size_row, cell_count * r_size_row);
         }
 

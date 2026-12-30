@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cinttypes>
 #include <condition_variable>
 #include <cmath>
 #include <cstddef>
@@ -892,7 +893,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 return ret;
             }
         }
-        GGML_ABORT("view of permuted tensor not implemented");
+        GGML_ABORT("view of permuted tensor not implemented: node=%s src=%s axis=%d", tensor->name, tensor->src[0]->name, axis);
         //return {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
     };
 
@@ -1109,7 +1110,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 continue;
             }
             src_ss[i] = ggml_backend_meta_get_split_state(stc, tensor->src[i], /*assume_sync =*/ true);
-            GGML_ASSERT(src_ss[i].axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
+            if (src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
+                GGML_ABORT("unknown split state: node=%s (%s) src%zu=%s (%s) ne=[%" PRId64 ", %" PRId64 ", %" PRId64 ", %" PRId64 "]",
+                    tensor->name, ggml_op_desc(tensor), i, tensor->src[i]->name, ggml_op_desc(tensor->src[i]),
+                    tensor->src[i]->ne[0], tensor->src[i]->ne[1], tensor->src[i]->ne[2], tensor->src[i]->ne[3]);
+            }
         }
 
         bool has_none_axis = false;

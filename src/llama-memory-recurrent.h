@@ -145,6 +145,7 @@ private:
 
     size_t total_size() const;
 
+    size_t r_size_cell(uint32_t il) const; // bytes of one cell in r_l[il]
     size_t size_r_bytes() const;
     size_t size_s_bytes() const;
     size_t size_p_bytes() const;

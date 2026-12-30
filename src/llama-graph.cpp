@@ -4519,7 +4519,7 @@ ggml_tensor * llm_graph_context::build_rs(
                bool   from_cache) const {
 
     GGML_UNUSED(rs_size);
-    ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
+    ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, ggml_nelements(s)/state_size);
 
     // Clear a single state which will then be copied to the other cleared states.
     // Note that this is a no-op when the view is zero-sized.
@@ -4557,7 +4557,7 @@ ggml_tensor * llm_graph_context::build_rs(
     ggml_build_forward_expand(gf,
         ggml_cpy(ctx0,
             states_extra,
-            ggml_view_2d(ctx0, s, state_size, (n_rs - n_seqs), s->nb[1], (rs_head + n_seqs)*s->nb[1])));
+            ggml_view_2d(ctx0, states, state_size, (n_rs - n_seqs), states->nb[1], (rs_head + n_seqs)*states->nb[1])));
 
     return output_states;
 }

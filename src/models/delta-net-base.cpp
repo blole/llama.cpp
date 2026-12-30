@@ -155,17 +155,21 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
-    GGML_ASSERT(conv_states_all->ne[0] % (channels*n_hist) == 0);
-    const int64_t n_blk = conv_states_all->ne[0] / (channels*n_hist);
+    // the row of a cell can be stored as several rows, see llama_memory_recurrent
+    const int64_t n_cells = mctx_cur->get_size();
+    const int64_t n_row   = ggml_nelements(conv_states_all)/n_cells;
+
+    GGML_ASSERT(n_row % (channels*n_hist) == 0);
+    const int64_t n_blk = n_row / (channels*n_hist);
 
     GGML_ASSERT(blk >= 0 && blk < n_blk);
     GGML_ASSERT(x->ne[0] == channels && x->ne[1] == n_seq_tokens && x->ne[2] == n_seqs);
     GGML_ASSERT(n_conv <= inp->n_conv);
 
     if (hist_rows == nullptr) {
-        hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs);
+        hist_rows = build_rs(inp, conv_states_all, n_row, n_seqs);
     }
-    GGML_ASSERT(hist_rows->ne[0] == conv_states_all->ne[0] && hist_rows->ne[1] == n_seqs);
+    GGML_ASSERT(hist_rows->ne[0] == n_row && hist_rows->ne[1] == n_seqs);
 
     // channels first: [window | pending], the histories of a row one after the other
     ggml_tensor * hist = nullptr;
@@ -198,7 +202,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     ggml_tensor * tail = ggml_view_3d(ctx0, cols, channels, n_dst, n_seqs, cols->nb[1], cols->nb[2],
             (n_conv + n_seq_tokens - n_dst)*cols->nb[1]);
     // the rows as [channels, n_blk*n_hist, cells], so that the view of the ubatch cells keeps their strides (-sm tensor)
-    ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_blk*n_hist, conv_states_all->ne[1]);
+    ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_blk*n_hist, n_cells);
     ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, channels, n_dst, n_seqs, hist_all->nb[1], hist_all->nb[2],
             kv_head*hist_all->nb[2] + blk*n_hist*hist_all->nb[1]);
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, hist_dst));
