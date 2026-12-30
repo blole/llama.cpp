@@ -12,6 +12,7 @@
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
 
+#include <map>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -2960,9 +2961,12 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
+        static const int prof_every = getenv("SCHED_PROF") ? 22*atoi(getenv("SCHED_PROF")) : 0;
+        const int64_t prof_t0 = ggml_time_us();
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
+        const int64_t prof_t1 = ggml_time_us();
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -2991,6 +2995,7 @@ struct llama_moe_cache::impl {
             }
         }
 
+        const int64_t prof_t2 = ggml_time_us();
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
         const bool use_host_cache = !fills.empty() && prepare_host_cache(pil, g, fills);
@@ -3049,6 +3054,19 @@ struct llama_moe_cache::impl {
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+
+        if (prof_every > 0) {
+            struct acc { int n = 0; double wait = 0, plan = 0, upload = 0, fills = 0, cpu = 0; };
+            static std::map<int64_t, acc> accs;
+            acc & a = accs[n_tokens];
+            a.wait += (prof_t1 - prof_t0)*1e-3; a.plan += (prof_t2 - prof_t1)*1e-3; a.upload += (ggml_time_us() - prof_t2)*1e-3;
+            a.fills += fills.size(); a.cpu += cpu.size();
+            if (++a.n == prof_every) {
+                fprintf(stderr, "LOOKPROF {\"tokens\":%d,\"wait\":%.3f,\"plan\":%.3f,\"upload\":%.3f,\"fills\":%.2f,\"cpu\":%.2f}\n",
+                    (int) n_tokens, a.wait/a.n, a.plan/a.n, a.upload/a.n, a.fills/a.n, a.cpu/a.n);
+                a = {};
+            }
+        }
 
         return true;
     }

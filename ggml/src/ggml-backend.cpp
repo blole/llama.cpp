@@ -22,6 +22,8 @@
 #include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
+#include <cinttypes>
+#include <map>
 #include <vector>
 
 #ifdef __APPLE__
@@ -2373,7 +2375,23 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+// SCHED_PROF=<n>: every n graphs with as many outputs, print where the host's time went, without extra waits (for measuring only)
+struct sched_prof_acc {
+    int n = 0;
+    double cpu_in = 0, cpu_run = 0, dev_in = 0, dev_weight = 0, prefetch = 0, dev_submit = 0, wall = 0, splits = 0;
+};
+static std::map<int64_t, sched_prof_acc> sched_prof_accs;
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+    static const int prof_every = getenv("SCHED_PROF") ? atoi(getenv("SCHED_PROF")) : 0;
+    sched_prof_acc cur;
+    const int64_t prof_start = ggml_time_us();
+    int64_t prof_t = prof_start;
+    auto lap = [&](double & where) {
+        const int64_t t = ggml_time_us();
+        where += (t - prof_t)*1e-3;
+        prof_t = t;
+    };
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
@@ -2407,9 +2425,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (host_read_pending) {
             ggml_backend_synchronize(split_backend);
         }
+        const bool prof_cpu = ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
+        lap(prof_cpu ? cur.cpu_in : cur.dev_in);
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
+        lap(cur.prefetch);
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
@@ -2417,8 +2438,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        lap(cur.dev_weight);
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            lap(prof_cpu ? cur.cpu_run : cur.dev_submit);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
@@ -2462,6 +2485,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (prof_every > 0 && sched->n_splits > 1) {
+        const struct ggml_cgraph & last = splits[sched->n_splits - 1].graph;
+        auto & a = sched_prof_accs[ggml_nelements(last.nodes[last.n_nodes - 1])];
+        a.cpu_in += cur.cpu_in; a.cpu_run += cur.cpu_run; a.dev_in += cur.dev_in; a.dev_weight += cur.dev_weight;
+        a.prefetch += cur.prefetch; a.dev_submit += cur.dev_submit; a.splits += sched->n_splits;
+        a.wall += (ggml_time_us() - prof_start)*1e-3;
+        if (++a.n == prof_every) {
+            fprintf(stderr, "SCHEDPROF {\"out\":%" PRId64 ",\"splits\":%.0f,\"wall\":%.2f,\"cpu_in\":%.2f,\"cpu_run\":%.2f,\"dev_in\":%.2f,\"dev_weight\":%.2f,\"prefetch\":%.2f,\"dev_submit\":%.2f}\n",
+                ggml_nelements(last.nodes[last.n_nodes - 1]), a.splits/a.n, a.wall/a.n, a.cpu_in/a.n, a.cpu_run/a.n, a.dev_in/a.n, a.dev_weight/a.n, a.prefetch/a.n, a.dev_submit/a.n);
+            a = {};
+        }
     }
 
     return GGML_STATUS_SUCCESS;

@@ -211,6 +211,10 @@ struct ggml_backend_meta_event_context {
 static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_t dev) {
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+    const char * off = getenv("GGML_META_EVENTS"); // for measuring only
+    if (off != nullptr && atoi(off) == 0) {
+        return nullptr;
+    }
     auto ctx = std::make_unique<ggml_backend_meta_event_context>();
     for (ggml_backend_dev_t simple_dev : meta_dev_ctx->simple_devs) {
         ctx->simple_events.emplace_back(ggml_backend_event_new(simple_dev));
