@@ -36,12 +36,14 @@ SOLVED = ".github/upstream/solved"
 # these stay as they are on master, whatever upstream has there
 OURS = [
     ".github/build",
+    ".github/inbox",
     ".github/upstream",
     ".github/workflows",
 ]
 # the workflows that run here; add one of upstream's to have it too
 KEPT = [
     ".github/workflows/cuda.yml",
+    ".github/workflows/inbox.yml",
     ".github/workflows/upstream.yml",
 ]
 

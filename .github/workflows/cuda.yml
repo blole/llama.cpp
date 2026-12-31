@@ -17,7 +17,9 @@ on:
     branches: [master]
     paths:
       - "**"
+      - "!.github/inbox/**"
       - "!.github/upstream/**"
+      - "!.github/workflows/inbox.yml"
       - "!.github/workflows/upstream.yml"
       - "!FORK.md"
   push: *programs
