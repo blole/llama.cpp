@@ -349,6 +349,7 @@ struct common_params_model {
 // draft-model-based speculative decoding parameters
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
+    int32_t n_seq_max = 0; // draft only while at most this many sequences generate, 0 = always
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
 
     float p_split = 0.1f; // speculative decoding split probability
