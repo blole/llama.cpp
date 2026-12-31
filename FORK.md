@@ -26,6 +26,7 @@ Its history is never rewritten.
 | Mixture-of-experts prompts through MMQ on Maxwell | [29](https://github.com/blole/llama.cpp/pull/29) | not offered | always on |
 | Faster 8-bit dot products on Maxwell | [48](https://github.com/blole/llama.cpp/pull/48) | from `avivsinai/llama.cpp` aafff7bc | always on |
 | Sums between local cards and an rpc-server's | [13](https://github.com/blole/llama.cpp/pull/13), [18](https://github.com/blole/llama.cpp/pull/18) | not offered | always on; `GGML_RPC_NO_COMM=1`, `GGML_RPC_NO_HUB=1` turn it off |
+| Draft only while few chats write at once | [53](https://github.com/blole/llama.cpp/pull/53) | not offered | `--spec-draft-max-slots` |
 | Faster writing with a quantized chat cache | [31](https://github.com/blole/llama.cpp/pull/31) | [35868](https://github.com/ggml-org/llama.cpp/pull/35868) at a1d25191b | always on |
 | Qwen4: read only the picked parts of a long chat | [15](https://github.com/blole/llama.cpp/pull/15) | not offered | always on without an RTX card or over RPC |
 | Faster Q4_K times a few vectors on Maxwell | [17](https://github.com/blole/llama.cpp/pull/17) | not offered | always on |
