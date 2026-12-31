@@ -1,0 +1,132 @@
+{
+ "begin": "2026-12-30T00:00:00Z",
+ "followed": {
+  "33479": {
+   "comments": 2,
+   "head": "28d43bacf",
+   "state": "closed"
+  },
+  "35679": {
+   "comments": 2,
+   "head": "3a4f89954",
+   "state": "open"
+  },
+  "35331": {
+   "comments": 3,
+   "head": "4e365a481",
+   "state": "open"
+  },
+  "33767": {
+   "comments": 3,
+   "head": "c7d814559",
+   "state": "open"
+  },
+  "35995": {
+   "comments": 4,
+   "head": "64e69021e",
+   "state": "open"
+  },
+  "32066": {
+   "comments": 1,
+   "head": "ad99aa9d4",
+   "state": "open"
+  },
+  "33283": {
+   "comments": 2,
+   "head": "c640b83a6",
+   "state": "open"
+  },
+  "35579": {
+   "comments": 1,
+   "head": "69bef8e52",
+   "state": "open"
+  },
+  "35165": {
+   "comments": 5,
+   "head": "c6e14b69a",
+   "state": "open"
+  },
+  "35868": {
+   "comments": 0,
+   "head": "a1d25191b",
+   "state": "open"
+  },
+  "34201": {
+   "comments": 2,
+   "head": "9053495dd",
+   "state": "open"
+  },
+  "33996": {
+   "comments": 1,
+   "head": "9266e11ff",
+   "state": "open"
+  },
+  "35228": {
+   "comments": 1,
+   "head": "c22839c64",
+   "state": "open"
+  },
+  "35227": {
+   "comments": 1,
+   "head": "85f3fb272",
+   "state": "open"
+  }
+ },
+ "shown": [
+  "fork:AMD-Ecosystem/llama.cpp",
+  "fork:AlexSkellington/llama.cpp-pascal",
+  "fork:HeXis-YS/llama.cpp",
+  "fork:Johnyyd/llama.cpp",
+  "fork:KyleAnthonyShepherd/llama.cpp",
+  "fork:Lbnf-creator/llama.cpp-gfx906",
+  "fork:Max9403/llama.cpp",
+  "fork:TernaryNet/llama.cpp",
+  "fork:ZHEQIUSHUI/llama.cpp",
+  "fork:avivsinai/llama.cpp",
+  "fork:centlakestefan/llama.cpp-mi50",
+  "fork:cwh6795/llama.cpp-m1max",
+  "fork:cyneck/llama.cpp",
+  "fork:dashline/llama.cpp",
+  "fork:deadtrickster/llama.cpp",
+  "fork:fletto2/llama.cpp-classifier",
+  "fork:gabepsilva/llama.cpp",
+  "fork:ganzuul/llama.cpp",
+  "fork:leinad-sch/llama.cpp",
+  "fork:matsutitech3/llama.cpp",
+  "fork:mvermeulen/llama.cpp",
+  "fork:neurall/Sparky",
+  "fork:sonicrules1234/llama.cpp",
+  "fork:tc-mb/llama.cpp",
+  "fork:tonyw/llama.cpp",
+  "fork:unslothai/llama.cpp",
+  "fork:zcomputerwiz/llama.cpp",
+  "fork:zgiles/llama.cpp",
+  "issue:24055",
+  "issue:28777",
+  "issue:34117",
+  "issue:36342",
+  "issue:36351",
+  "issue:36376",
+  "pr:33479",
+  "pr:36265",
+  "pr:36282",
+  "pr:36299",
+  "pr:36325",
+  "pr:36327",
+  "pr:36331",
+  "pr:36335",
+  "pr:36336",
+  "pr:36337",
+  "pr:36341",
+  "pr:36345",
+  "pr:36346",
+  "pr:36354",
+  "pr:36355",
+  "pr:36363",
+  "pr:36369",
+  "pr:36372",
+  "pr:36375",
+  "pr:36378"
+ ],
+ "until": "2026-12-31T07:08:54Z"
+}
