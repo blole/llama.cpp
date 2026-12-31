@@ -2,6 +2,29 @@
 
 > **This is a fork** of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), with faster multi-GPU and better support for older NVIDIA cards (Pascal, Maxwell). [See what it adds](FORK.md).
 
+## What it runs, and how fast
+
+A 95B model at 38 tokens/s, on one GTX 1070 Ti (2017) and two Tesla M60s (2015).
+Everything in the table runs with `--split-mode tensor`, in short chats; long chats are slower.
+
+<table>
+  <tr><th rowspan="2">Model</th><th rowspan="2">Cards</th><th colspan="2">Writing, tokens/s</th><th rowspan="2">Reading,<br>tokens/s</th><th rowspan="2">Measured</th></tr>
+  <tr><th>1 chat</th><th>4 chats, total</th></tr>
+  <tr><td><b>NemoChonk-Nano-95B-A7B</b><br>IQ2_XS, 31 GB</td><td>1070&nbsp;Ti&nbsp;+&nbsp;2×&nbsp;M60</td><td align="right"><b>38</b></td><td align="right"><b>57</b></td><td align="right">155</td><td><a href="https://github.com/blole/llama.cpp/issues/51">2026‑12‑31</a></td></tr>
+  <tr><td rowspan="2"><b>Muse-Glimmer-1.5-30B</b> (dense)<br>UD-Q4_K_XL, 16 GB</td><td>2×&nbsp;1070&nbsp;Ti</td><td align="right">18</td><td align="right">48</td><td align="right">253</td><td><a href="https://github.com/blole/llama.cpp/issues/62">2026‑12‑31</a></td></tr>
+  <tr><td>2×&nbsp;M60</td><td align="right">19</td><td align="right">43</td><td align="right">147</td><td><a href="https://github.com/blole/llama.cpp/issues/62">2026‑12‑29</a></td></tr>
+  <tr><td><b>Qwen4-35B-A3B</b><br>UD-Q4_K_XL, 36 GB</td><td>2×&nbsp;M60</td><td align="right">29</td><td align="right">70</td><td align="right"></td><td><a href="https://github.com/blole/llama.cpp/issues/40">2026‑12‑28</a></td></tr>
+  <tr><td><b>gpt-oss-20b</b><br>Q4_K_M</td><td>2×&nbsp;M60</td><td align="right">64</td><td align="right">130</td><td align="right"></td><td><a href="https://github.com/blole/llama.cpp/issues/40">2026‑12‑28</a></td></tr>
+  <tr><td rowspan="2"><b>Qwen3.5-9B</b><br>Q4_K_M</td><td>2×&nbsp;1070&nbsp;Ti</td><td align="right">48</td><td align="right">124</td><td align="right">796</td><td><a href="https://github.com/blole/llama.cpp/issues/43">2026‑12‑29</a></td></tr>
+  <tr><td>2×&nbsp;M60</td><td align="right">49</td><td align="right">110</td><td align="right">499</td><td><a href="https://github.com/blole/llama.cpp/issues/62">2026‑12‑30</a></td></tr>
+</table>
+
+Reading is one prompt at a time.
+A 1070 Ti has 8 GB, and an M60 is two GPUs of 8 GB each.
+[How each was measured](https://github.com/blole/llama.cpp/issues/62), with the flags.
+
+For comparison, NemoChonk with the usual `--split-mode layer`, and without a draft model, wrote 16 tokens/s in 1 chat and 33 in 4, on the same kinds of cards.
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">

@@ -54,4 +54,7 @@ Its history is never rewritten.
 - **Upstream's `master` is merged in every day** by [upstream.yml](.github/workflows/upstream.yml).
   When that conflicts, `master` stays as it was until somebody solves it, as [upstream.py](.github/upstream/upstream.py) says.
 - **Every commit of `master` is built** for our cards by [cuda.yml](.github/workflows/cuda.yml), as are pull requests from branches of this repository; `master-built` is the newest that compiled.
+- **The speeds at the top of the README** are measured, never estimated, and each links to its measurement, in a ticket here.
+  A pull request that makes one of them faster changes its row too.
+  Every day an agent looks for newer measurements, and for rows that have become old.
 - **What's new elsewhere**, in upstream's pull requests and issues and in all of its forks, is collected every day on the branch [inbox](https://github.com/blole/llama.cpp/tree/inbox) by [inbox.yml](.github/workflows/inbox.yml), for an agent to sort.
