@@ -1,5 +1,7 @@
 # llama.cpp
 
+> **This is a fork** of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), with faster multi-GPU and better support for older NVIDIA cards (Pascal, Maxwell). [See what it adds](FORK.md).
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">
