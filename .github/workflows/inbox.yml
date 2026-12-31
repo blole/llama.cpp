@@ -1,0 +1,32 @@
+# Collects what's new around llama.cpp for our cards, on the branch `inbox`
+# (.github/inbox/inbox.py). An agent sorts it an hour later.
+name: inbox
+
+on:
+  schedule:
+    # in UTC; GitHub often starts these late
+    - cron: "10 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: inbox
+
+jobs:
+  inbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            /.github/inbox
+            /FORK.md
+          sparse-checkout-cone-mode: false
+      - run: |
+          git config --global url."https://x-access-token:$GH_TOKEN@github.com/blole/".insteadOf https://github.com/blole/
+          python3 .github/inbox/inbox.py collect
+        env:
+          GH_TOKEN: ${{ github.token }}
