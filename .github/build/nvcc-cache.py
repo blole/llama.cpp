@@ -17,11 +17,17 @@
 #    card's code), cudafe++ and g++. So a change that only adds a function
 #    nothing here calls costs cicc but not ptxas.
 #
-# NVCC_CACHE_DIR says where (~/.cache/nvcc-cache), NVCC_CACHE_LOG=<file> gets a
-# line for each file and step, and `nvcc-cache.py --prune <days>` deletes what
-# wasn't used for that long.
+# NVCC_CACHE_DIR says where (~/.cache/nvcc-cache), and NVCC_CACHE_LOG=<file> gets
+# a line for each file and step.
+#
+# In a build directory of ninja's, before it has built anything:
+#
+#   nvcc-cache.py --share <target>...    # what has to be compiled, as JSON, in
+#                                        # shares for several machines (#66)
+#   nvcc-cache.py --compile <object>...  # only these
 
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -42,6 +48,13 @@ LOG = os.environ.get("NVCC_CACHE_LOG")
 FORMAT = "1"
 # how many sets of headers to remember for one file
 MANIFEST_ENTRIES = 20
+# A file takes 10 to 250 s, beside three others on GitHub's 4 cores. Less than this
+# in all isn't worth other machines, which need a minute to start
+ALONE = 400
+# what one more machine should have to do, and how many there may be: GitHub gives
+# us 20 at once, for all builds together, and three more do what isn't CUDA
+SHARE = 200
+MACHINES = 11
 
 # the preprocessor's line markers, and empty lines, which it leaves for what
 # it took out
@@ -157,6 +170,11 @@ def compiler(nvcc: str) -> str:
     return " ".join(f"{tool.name}={tool.stat().st_size}" for tool in tools)
 
 
+@functools.cache
+def file_digest(name: str) -> str:
+    return digest(Path(name).read_bytes())
+
+
 def headers_state(names: list[str]) -> str:
     """The contents of the headers, the system's by size only"""
     total = []
@@ -165,7 +183,7 @@ def headers_state(names: list[str]) -> str:
             if name.startswith("/usr/"):
                 total.append(f"{name} {os.stat(name).st_size}")
             else:
-                total.append(f"{name} {digest(Path(name).read_bytes())}")
+                total.append(f"{name} {file_digest(name)}")
         except OSError:
             total.append(f"{name} gone")
     return digest("\n".join(total))
@@ -197,11 +215,15 @@ def cached(step: Step, key: str, outputs: list[Path], label: str) -> None:
     log("step", step.tool, f"{time.monotonic() - start:.1f}s", label)
 
 
+def identify(command: list[str]) -> tuple[str, str]:
+    tools = compiler(command[0])
+    return tools, digest(tools, os.getcwd(), *command)
+
+
 def build(command: list[str], source: str, out: Path, keep: Path) -> None:
     args = command[1:]
     label = Path(source).name
-    tools = compiler(command[0])
-    identity = digest(tools, os.getcwd(), *command)
+    tools, identity = identify(command)
 
     # 1. headers that are all as they were
     manifest_key = digest("manifest", identity)
@@ -273,7 +295,9 @@ def build(command: list[str], source: str, out: Path, keep: Path) -> None:
                 plain(step)
         data = out.read_bytes()
         save(object_key, data)
-        log("file compiled", f"{time.monotonic() - start:.1f}s", label)
+        seconds = time.monotonic() - start
+        save(digest("seconds", label), f"{seconds:.1f}".encode())
+        log("file compiled", f"{seconds:.1f}s", label)
     out.write_bytes(data)
     write_depfile(args, source, headers)
     entry = {"headers": headers, "state": state, "object": object_key}
@@ -281,21 +305,73 @@ def build(command: list[str], source: str, out: Path, keep: Path) -> None:
     save(manifest_key, json.dumps(manifest[:MANIFEST_ENTRIES]).encode())
 
 
-def prune(days: float) -> None:
-    oldest = time.time() - days * 86400
-    left = 0
-    for path in CACHE.glob("??/*"):
-        if path.stat().st_mtime < oldest:
-            path.unlink()
-        else:
-            left += path.stat().st_size
-    print(f"nvcc-cache: {left / 1e6:.0f} MB left")
+def commands(targets: list[str]) -> dict[str, list[str]]:
+    """What ninja would run through this script for them, by object"""
+    listed = subprocess.run(
+        ["ninja", "-t", "commands", *targets],
+        stdout=subprocess.PIPE,
+        text=True,
+        check=True,
+    ).stdout
+    found = {}
+    for line in listed.splitlines():
+        if Path(__file__).name in line:
+            command = shlex.split(line)
+            if "-c" in command and (out := option(command, "-o")):
+                found[out] = command
+    return found
+
+
+def seconds_for(out: str) -> float:
+    """As long as it took the last time, with whatever options"""
+    return float(load(digest("seconds", Path(out).stem)) or 30)
+
+
+def share(targets: list[str]) -> list[list[str]]:
+    todo = []
+    for out, command in commands(targets).items():
+        _, identity = identify(command[1:])
+        manifest = json.loads(load(digest("manifest", identity)) or b"[]")
+        if not any(
+            headers_state(entry["headers"]) == entry["state"]
+            and slot(entry["object"]).exists()
+            for entry in manifest
+        ):
+            todo.append((seconds_for(out), out))
+    total = sum(seconds for seconds, _ in todo)
+    print(f"{len(todo)} CUDA files to compile, {total:.0f} s", file=sys.stderr)
+    if total < ALONE:
+        return []
+    shares: list[list[str]] = [[] for _ in range(min(MACHINES, int(total / SHARE)))]
+    loads = [0.0] * len(shares)
+    for seconds, out in sorted(todo, reverse=True):
+        least = loads.index(min(loads))
+        shares[least].append(out)
+        loads[least] += seconds
+    return shares
+
+
+def compile_all(outs: list[str]) -> None:
+    """In the order given, the slowest first"""
+
+    def one(command: list[str]) -> None:
+        # a file that doesn't compile is reported by the build that needs it
+        subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    every = commands(outs)
+    for out in outs:
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        list(pool.map(one, [every[out] for out in outs]))
 
 
 def main() -> None:
     command = sys.argv[1:]
-    if command[:1] == ["--prune"]:
-        prune(float(command[1]))
+    if command[:1] == ["--share"]:
+        print(json.dumps(share(command[1:])))
+        return
+    if command[:1] == ["--compile"]:
+        compile_all(command[1:])
         return
     args = command[1:]
     out = option(args, "-o")
