@@ -21,6 +21,7 @@ Its history is never rewritten.
 | MoE cache without side streams on Pascal and Maxwell | [28](https://github.com/blole/llama.cpp/pull/28) | not offered | always on; `GGML_CUDA_CACHE_SIDE_STREAMS=1` turns it off |
 | DFlash2 drafts in split mode tensor | [9](https://github.com/blole/llama.cpp/pull/9) | [35579](https://github.com/ggml-org/llama.cpp/pull/35579), adapted | `--spec-type draft-dflash2` |
 | NemoChonk in split mode tensor, its recurrent layers too | [34](https://github.com/blole/llama.cpp/pull/34), [37](https://github.com/blole/llama.cpp/pull/37), [47](https://github.com/blole/llama.cpp/pull/47) | [35165](https://github.com/ggml-org/llama.cpp/pull/35165) at c6e14b69a, and our own part for the recurrent layers | `--split-mode tensor`, also with a draft |
+| NemoChonk: one sum over the cards for a layer's attention and experts | [52](https://github.com/blole/llama.cpp/pull/52) | not offered | always on in `--split-mode tensor` |
 | Busy slots' prompts kept on shutdown | [12](https://github.com/blole/llama.cpp/pull/12) | not offered | `--cache-disk` |
 | Mixture-of-experts prompts through MMQ on Maxwell | [29](https://github.com/blole/llama.cpp/pull/29) | not offered | always on |
 | Faster 8-bit dot products on Maxwell | [48](https://github.com/blole/llama.cpp/pull/48) | from `avivsinai/llama.cpp` aafff7bc | always on |
