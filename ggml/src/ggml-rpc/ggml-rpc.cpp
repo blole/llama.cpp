@@ -86,6 +86,8 @@ enum rpc_cmd {
     RPC_CMD_SUPPORTS_OP_BATCH,
     RPC_CMD_SUPPORTS_OP,
     RPC_CMD_NONE,
+    RPC_CMD_COMM_ALLREDUCE_BEGIN,
+    RPC_CMD_COMM_ALLREDUCE_WAIT,
     RPC_CMD_COUNT,
 };
 
@@ -116,6 +118,8 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
         case RPC_CMD_COMM_INIT:         return "COMM_INIT";
         case RPC_CMD_COMM_ALLREDUCE:    return "COMM_ALLREDUCE";
         case RPC_CMD_COMM_FREE:         return "COMM_FREE";
+        case RPC_CMD_COMM_ALLREDUCE_BEGIN: return "COMM_ALLREDUCE_BEGIN";
+        case RPC_CMD_COMM_ALLREDUCE_WAIT:  return "COMM_ALLREDUCE_WAIT";
         case RPC_CMD_SUPPORTS_OP_BATCH: return "SUPPORTS_OP_BATCH";
         case RPC_CMD_SUPPORTS_OP:       return "SUPPORTS_OP";
         case RPC_CMD_NONE:              return "NONE";
@@ -299,6 +303,17 @@ struct rpc_msg_comm_free_req {
     uint32_t device;
 };
 
+struct rpc_msg_comm_allreduce_begin_req {
+    uint32_t   device;
+    uint32_t   group;
+    rpc_tensor tensor;
+};
+
+struct rpc_msg_comm_allreduce_wait_req {
+    uint32_t device;
+    uint32_t group;
+};
+
 // SET_TENSOR header, followed by the data
 struct rpc_msg_set_tensor_req {
     rpc_tensor tensor;
@@ -451,6 +466,8 @@ RPC_MSG_TYPES(RPC_CMD_GRAPH_RECOMPUTE,   rpc_msg_graph_recompute_req,   void);
 RPC_MSG_TYPES(RPC_CMD_COMM_INIT,         rpc_msg_comm_init_req,         rpc_msg_comm_init_rsp);
 RPC_MSG_TYPES(RPC_CMD_COMM_ALLREDUCE,    rpc_msg_comm_allreduce_req,    void);
 RPC_MSG_TYPES(RPC_CMD_COMM_FREE,         rpc_msg_comm_free_req,         void);
+RPC_MSG_TYPES(RPC_CMD_COMM_ALLREDUCE_BEGIN, rpc_msg_comm_allreduce_begin_req, void);
+RPC_MSG_TYPES(RPC_CMD_COMM_ALLREDUCE_WAIT,  rpc_msg_comm_allreduce_wait_req,  void);
 RPC_MSG_TYPES(RPC_CMD_SUPPORTS_OP,       rpc_msg_supports_op_req,       rpc_msg_supports_op_rsp);
 
 #undef RPC_MSG_TYPES
@@ -1848,9 +1865,77 @@ public:
 
     // queues the reduction of the devices' tensors with the peer's
     bool allreduce(ggml_backend_t * backends, ggml_tensor ** tensors) {
+        // their slots may be needed
+        for (int group = 0; group < 2; group++) {
+            allreduce_wait(group);
+        }
+        return queue(backends, tensors, nullptr);
+    }
+
+    // whether two groups can have a reduction of this many numbers under way at the same time
+    bool allreduce_fits(int64_t ne) const {
+        return (ne + slot_count(ne) - 1)/slot_count(ne) <= N_SLOTS/2;
+    }
+
+    // The same as allreduce(), but the devices go on with other work and only wait for the result where
+    // allreduce_wait() is called. Both sides have to queue their reductions in the same order.
+    bool allreduce_begin(ggml_backend_t * backends, ggml_tensor ** tensors, int group) {
+        pending_t & p = pending[group];
+        if (!p.parts.empty() || !allreduce_fits(ggml_nelements(tensors[0]))) {
+            return false;
+        }
+        p.backends.assign(backends, backends + hub->n_devices);
+        p.tensors.clear();
+        for (int i = 0; i < hub->n_devices; i++) {
+            p.tensors.push_back(*tensors[i]); // the server's are gone after the request
+        }
+        return queue(backends, tensors, &p.parts);
+    }
+
+    bool allreduce_pending(int group) const {
+        return !pending[group].parts.empty();
+    }
+
+    void allreduce_wait(int group) {
+        pending_t & p = pending[group];
+        std::vector<ggml_tensor *> tensors;
+        for (ggml_tensor & t : p.tensors) {
+            tensors.push_back(&t);
+        }
+        for (const part_t & part : p.parts) {
+            launch(hub, p.backends.data(), tensors.data(), part.offset, part.count, part.type, part.token % N_SLOTS, part.token,
+                    /*contribute =*/ false, /*store =*/ true);
+        }
+        p.parts.clear();
+    }
+
+private:
+    struct part_t {
+        int64_t        offset;
+        int64_t        count;
+        enum ggml_type type;
+        int            token;
+    };
+    // what is queued, but not yet stored by the devices
+    struct pending_t {
+        std::vector<ggml_backend_t> backends;
+        std::vector<ggml_tensor>    tensors;
+        std::vector<part_t>         parts;
+    };
+    pending_t pending[2];
+
+    wire_t get_wire(int64_t ne) const {
+        return ne >= 32768 ? WIRE_BF16 : wire_small;
+    }
+    int64_t slot_count(int64_t ne) const {
+        return SLOT_BYTES/(get_wire(ne) == WIRE_F32 ? sizeof(float) : sizeof(uint16_t));
+    }
+
+    // with parts the devices only contribute, and the caller has them store the result later
+    bool queue(ggml_backend_t * backends, ggml_tensor ** tensors, std::vector<part_t> * parts) {
         const int64_t ne   = ggml_nelements(tensors[0]);
-        const wire_t  wire = ne >= 32768 ? WIRE_BF16 : wire_small;
-        const int64_t max  = SLOT_BYTES/(wire == WIRE_F32 ? sizeof(float) : sizeof(uint16_t));
+        const wire_t  wire = get_wire(ne);
+        const int64_t max  = slot_count(ne);
         for (int64_t offset = 0; offset < ne; offset += max) {
             const int token = (int) ++n_queued;
             const int slot  = token % N_SLOTS;
@@ -1859,15 +1944,18 @@ public:
                 wait(hub->consumed, slot, token - N_SLOTS);
             }
             tasks[slot] = { (int) std::min(max, ne - offset), wire };
-            launch(hub, backends, tensors, offset, tasks[slot].count, wire == WIRE_F32 ? GGML_TYPE_F32 : GGML_TYPE_BF16, slot, token);
+            const ggml_type type = wire == WIRE_F32 ? GGML_TYPE_F32 : GGML_TYPE_BF16;
+            launch(hub, backends, tensors, offset, tasks[slot].count, type, slot, token, /*contribute =*/ true, /*store =*/ parts == nullptr);
+            if (parts != nullptr) {
+                parts->push_back({ offset, tasks[slot].count, type, token });
+            }
             n_launched.store(token, std::memory_order_release);
         }
         return !failed;
     }
 
-private:
     static constexpr size_t SLOT_BYTES = 512*1024;
-    static constexpr int    N_SLOTS    = 8;
+    static constexpr int    N_SLOTS    = 32;
     static constexpr int    Q8_BLOCK   = 32; // values that share a scale
 
     struct task_t {
@@ -2246,6 +2334,7 @@ static bool comm_allreduce_hub(void * comm_ctx_v, ggml_tensor ** tensors) {
 static constexpr uint8_t RPC_COMM_CAN_USE_BACKEND = 1;
 static constexpr uint8_t RPC_COMM_CAN_USE_HUB     = 2;
 static constexpr int     RPC_COMM_WIRE_SHIFT      = 2; // above these, the client's rpc_hub::wire_t
+static constexpr uint8_t RPC_COMM_CAN_BEGIN       = 16; // the server knows RPC_CMD_COMM_ALLREDUCE_BEGIN and _WAIT
 
 class rpc_server {
 public:
@@ -2283,6 +2372,8 @@ public:
     bool comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_init_rsp & response);
     bool comm_allreduce(const rpc_msg_comm_allreduce_req & request);
     bool comm_free(const rpc_msg_comm_free_req & request);
+    bool comm_allreduce_begin(const rpc_msg_comm_allreduce_begin_req & request);
+    bool comm_allreduce_wait(const rpc_msg_comm_allreduce_wait_req & request);
     bool has_comm() const {
         return std::any_of(comm_states.begin(), comm_states.end(), [](const rpc_comm_state & s) { return s.allreduce_fn != nullptr; });
     }
@@ -3141,7 +3232,7 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
     uint8_t self_can_use_backend_comm = !no_backend_communicator && init_rank != nullptr && allreduce_fn != nullptr ? RPC_COMM_CAN_USE_BACKEND : 0;
     if (request.world == 2) {
         state.hub = rpc_hub::create(&backends[dev_id], 1);
-        self_can_use_backend_comm |= state.hub != nullptr ? RPC_COMM_CAN_USE_HUB : 0;
+        self_can_use_backend_comm |= state.hub != nullptr ? RPC_COMM_CAN_USE_HUB | RPC_COMM_CAN_BEGIN : 0;
     }
     std::vector<uint8_t> all_can_use_backend_comm(request.world);
     if (!comm_bootstrap_exchange(&state, &self_can_use_backend_comm, all_can_use_backend_comm.data(),
@@ -3225,6 +3316,34 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
         LOG_ERROR("[%s] allreduce failed for tensor %s\n", __func__, t_dst->name);
         return false;
     }
+    return true;
+}
+
+bool rpc_server::comm_allreduce_begin(const rpc_msg_comm_allreduce_begin_req & request) {
+    if (request.device >= backends.size() || request.group > 1 || comm_states[request.device].hub == nullptr) {
+        LOG_ERROR("[%s] no communicator for device %u\n", __func__, request.device);
+        return false;
+    }
+    rpc_comm_state & state = comm_states[request.device];
+    ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
+    if (tensor == nullptr || tensor->buffer == nullptr || tensor->type != GGML_TYPE_F32 || ggml_nelements(tensor) == 0 ||
+            !ggml_is_contiguously_allocated(tensor)) {
+        LOG_ERROR("[%s] error deserializing tensor\n", __func__);
+        return false;
+    }
+    if (!state.hub->allreduce_begin(&state.pairwise_backend, &tensor, (int) request.group)) {
+        LOG_ERROR("[%s] allreduce failed for tensor %s\n", __func__, tensor->name);
+        return false;
+    }
+    return true;
+}
+
+bool rpc_server::comm_allreduce_wait(const rpc_msg_comm_allreduce_wait_req & request) {
+    if (request.device >= backends.size() || request.group > 1 || comm_states[request.device].hub == nullptr) {
+        LOG_ERROR("[%s] no communicator for device %u\n", __func__, request.device);
+        return false;
+    }
+    comm_states[request.device].hub->allreduce_wait((int) request.group);
     return true;
 }
 
@@ -3385,6 +3504,8 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 case RPC_CMD_COMM_INIT:         ok = rpc_serve<RPC_CMD_COMM_INIT>        (sock, server, &rpc_server::comm_init);
                                                 sock->set_busy_poll(server.has_comm()); break;
                 case RPC_CMD_COMM_ALLREDUCE:    ok = rpc_serve<RPC_CMD_COMM_ALLREDUCE>   (sock, server, &rpc_server::comm_allreduce);    break;
+                case RPC_CMD_COMM_ALLREDUCE_BEGIN: ok = rpc_serve<RPC_CMD_COMM_ALLREDUCE_BEGIN>(sock, server, &rpc_server::comm_allreduce_begin); break;
+                case RPC_CMD_COMM_ALLREDUCE_WAIT:  ok = rpc_serve<RPC_CMD_COMM_ALLREDUCE_WAIT> (sock, server, &rpc_server::comm_allreduce_wait);  break;
                 case RPC_CMD_COMM_FREE:         ok = rpc_serve<RPC_CMD_COMM_FREE>        (sock, server, &rpc_server::comm_free);
                                                 sock->set_busy_poll(server.has_comm()); break;
                 default:
@@ -3685,6 +3806,7 @@ struct rpc_local_comm {
     std::shared_ptr<rpc_dispatcher> dispatcher;
     uint32_t                        device;
     bool                            busy_spin = true;
+    bool                            can_begin = false; // the server has the commands for it
     std::vector<ggml_backend_dev_t> devs;
     rpc_comm_state                  state;
 
@@ -3745,6 +3867,7 @@ static std::shared_ptr<rpc_local_comm> rpc_local_comm_get(const ggml_backend_rpc
         return nullptr;
     }
     if ((backend_comms[0] & backend_comms[1] & RPC_COMM_CAN_USE_HUB) != 0) {
+        comm->can_begin = (backend_comms[0] & RPC_COMM_CAN_BEGIN) != 0;
         comm->state.hub = std::move(hub);
         comm->state.hub->start(comm->state.peers[0], false, wire);
         // the commands are far ahead of the devices then, so there is no hurry to send them
@@ -3938,6 +4061,50 @@ static bool ggml_backend_rpc_comm_allreduce_tensor(void * comm_ctx_v, ggml_tenso
     return true;
 }
 
+// Only with the hub, which is all that never waits on the CPU.
+static bool ggml_backend_rpc_comm_allreduce_tensor_begin(void * comm_ctx_v, ggml_tensor ** tensors, int group, bool probe) {
+    ggml_backend_rpc_comm_context * comm_ctx = (ggml_backend_rpc_comm_context *) comm_ctx_v;
+    if (comm_ctx == nullptr || comm_ctx->local == nullptr || comm_ctx->local->state.hub == nullptr || !comm_ctx->local->can_begin) {
+        return false;
+    }
+    rpc_local_comm & comm    = *comm_ctx->local;
+    const size_t     n_ranks = comm_ctx->local_backends.size() + 1;
+    const int64_t    ne      = ggml_nelements(tensors[0]);
+    if (ne == 0 || !comm.state.hub->allreduce_fits(ne)) {
+        return false;
+    }
+    std::vector<ggml_tensor *> locals;
+    for (size_t i = 0; i < n_ranks; i++) {
+        const bool remote = i == comm_ctx->remote_idx;
+        if (tensors[i] == nullptr || tensors[i]->type != GGML_TYPE_F32 || ggml_nelements(tensors[i]) != ne ||
+                !ggml_is_contiguously_allocated(tensors[i]) || tensors[i]->buffer == nullptr ||
+                ggml_backend_buffer_is_rpc(tensors[i]->buffer) != remote) {
+            return false;
+        }
+        if (!remote) {
+            locals.push_back(tensors[i]);
+        }
+    }
+    if (probe) {
+        return true;
+    }
+    comm.dispatcher->call_async<RPC_CMD_COMM_ALLREDUCE_BEGIN>({ comm.device, (uint32_t) group, serialize_tensor(tensors[comm_ctx->remote_idx]) });
+    // the server has begun its part, so there is no way back from here
+    RPC_STATUS_ASSERT(comm.state.hub->allreduce_begin(comm_ctx->local_backends.data(), locals.data(), group));
+    return true;
+}
+
+static void ggml_backend_rpc_comm_allreduce_tensor_wait(void * comm_ctx_v, int group) {
+    ggml_backend_rpc_comm_context * comm_ctx = (ggml_backend_rpc_comm_context *) comm_ctx_v;
+    if (comm_ctx == nullptr || comm_ctx->local == nullptr || comm_ctx->local->state.hub == nullptr ||
+            !comm_ctx->local->state.hub->allreduce_pending(group)) {
+        return;
+    }
+    rpc_local_comm & comm = *comm_ctx->local;
+    comm.dispatcher->call_async<RPC_CMD_COMM_ALLREDUCE_WAIT>({ comm.device, (uint32_t) group });
+    comm.state.hub->allreduce_wait(group);
+}
+
 static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (std::strcmp(name, "ggml_backend_rpc_add_server") == 0) {
         return (void *)ggml_backend_rpc_add_server;
@@ -3956,6 +4123,12 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (std::strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_rpc_comm_allreduce_tensor;
+    }
+    if (std::strcmp(name, "ggml_backend_comm_allreduce_tensor_begin") == 0) {
+        return (void *)ggml_backend_rpc_comm_allreduce_tensor_begin;
+    }
+    if (std::strcmp(name, "ggml_backend_comm_allreduce_tensor_wait") == 0) {
+        return (void *)ggml_backend_rpc_comm_allreduce_tensor_wait;
     }
     return NULL;
 

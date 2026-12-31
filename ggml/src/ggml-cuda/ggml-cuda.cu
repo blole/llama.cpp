@@ -1666,12 +1666,8 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
 }
 #endif // GGML_USE_NCCL
 
-// Run the internal AR pipeline.  Returns false on unsupported / failed input
-// -- the caller decides whether to abort (env-forced) or fall back silently.
-static bool ggml_backend_cuda_comm_allreduce_internal(
+static bool ggml_backend_cuda_comm_internal_supported(
         ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
-    GGML_ASSERT(comm_ctx->ar_pipeline != nullptr);
-
     const size_t n_backends = comm_ctx->backends.size();
     GGML_ASSERT(tensors[0] != nullptr);
 
@@ -1681,10 +1677,6 @@ static bool ggml_backend_cuda_comm_allreduce_internal(
     if (type != GGML_TYPE_F32 && type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) {
         GGML_LOG_DEBUG("%s: internal unsupported: type=%d\n", __func__, (int) type);
         return false;
-    }
-
-    if (ne == 0) {
-        return true;
     }
 
     for (size_t i = 0; i < n_backends; ++i) {
@@ -1709,6 +1701,21 @@ static bool ggml_backend_cuda_comm_allreduce_internal(
             return false;
         }
         GGML_ASSERT((ggml_nbytes(tensors[i]) & 0xF) == 0);
+    }
+    return true;
+}
+
+// Run the internal AR pipeline.  Returns false on unsupported / failed input
+// -- the caller decides whether to abort (env-forced) or fall back silently.
+static bool ggml_backend_cuda_comm_allreduce_internal(
+        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
+    GGML_ASSERT(comm_ctx->ar_pipeline != nullptr);
+
+    if (!ggml_backend_cuda_comm_internal_supported(comm_ctx, tensors)) {
+        return false;
+    }
+    if (ggml_nelements(tensors[0]) == 0) {
+        return true;
     }
 
     return ggml_cuda_ar_allreduce(comm_ctx->ar_pipeline, comm_ctx->backends.data(), tensors);
@@ -1933,6 +1940,28 @@ static bool ggml_backend_cuda_comm_allreduce_tensor(void * comm_ctx_v, struct gg
     }
     auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
     return comm_ctx->try_allreduce(comm_ctx, tensors);
+}
+
+// Reductions beside the computing always go through the internal pipeline, also when NCCL does the others.
+static bool ggml_backend_cuda_comm_allreduce_tensor_begin(void * comm_ctx_v, struct ggml_tensor ** tensors, int group, bool probe) {
+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    if (probe) {
+        if (comm_ctx->backends.size() < 2 || !ggml_backend_cuda_comm_internal_supported(comm_ctx, tensors) || ggml_nelements(tensors[0]) == 0) {
+            return false;
+        }
+        if (comm_ctx->ar_pipeline == nullptr) {
+            comm_ctx->ar_pipeline = ggml_cuda_ar_pipeline_init(comm_ctx->dev_ids.data(), comm_ctx->dev_ids.size());
+        }
+    }
+    return comm_ctx->ar_pipeline != nullptr &&
+        ggml_cuda_ar_allreduce_begin(comm_ctx->ar_pipeline, comm_ctx->backends.data(), tensors, group, probe);
+}
+
+static void ggml_backend_cuda_comm_allreduce_tensor_wait(void * comm_ctx_v, int group) {
+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    if (comm_ctx->ar_pipeline != nullptr) {
+        ggml_cuda_ar_allreduce_wait(comm_ctx->ar_pipeline, comm_ctx->backends.data(), group);
+    }
 }
 
 // host buffer type
@@ -4378,6 +4407,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_backend_comm_allreduce_tensor_begin") == 0) {
+        return (void *)ggml_backend_cuda_comm_allreduce_tensor_begin;
+    }
+    if (strcmp(name, "ggml_backend_comm_allreduce_tensor_wait") == 0) {
+        return (void *)ggml_backend_cuda_comm_allreduce_tensor_wait;
     }
 #ifdef GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {

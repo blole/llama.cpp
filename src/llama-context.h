@@ -507,6 +507,16 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // Leapfrog (LLAMA_LEAPFROG=1, only split mode tensor): two ubatches of a prompt at once, the devices compute one
+    // while they exchange the results of the other. The first one is allocated in a scheduler of its own.
+    ggml_backend_t                      leapfrog = nullptr; // the meta backend, if it is on
+    ggml_backend_sched_ptr              sched_leapfrog;
+    size_t                              sched_leapfrog_max_nodes = 0;
+    std::array<llm_graph_result_ptr, 2> gf_res_leapfrog;
+
+    void leapfrog_reserve(size_t max_nodes, const llama_memory_context_i * mctx);
+    void leapfrog_swap(); // sched and gf_res_prev with the ones of the first ubatch
+
     // DFly2 draft context: the target state that its graph reads and the inputs of the next block
     std::unique_ptr<llama_dfly_inputs> dfly_inputs;
 

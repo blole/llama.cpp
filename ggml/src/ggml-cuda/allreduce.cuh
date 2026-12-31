@@ -27,3 +27,19 @@ bool ggml_cuda_ar_allreduce(
     ggml_backend_t        * backends,
     ggml_tensor           ** tensors);
 
+// The same with the copy engines, on streams of their own beside the backends' computing.
+// There can be one per group (0 or 1) at a time. With probe it only makes sure that there is
+// memory for it. Preconditions as above.
+bool ggml_cuda_ar_allreduce_begin(
+    ggml_cuda_ar_pipeline * pipeline,
+    ggml_backend_t        * backends,
+    ggml_tensor           ** tensors,
+    int                     group,
+    bool                    probe);
+
+// Makes the backends' later work wait for the group's AllReduce.
+void ggml_cuda_ar_allreduce_wait(
+    ggml_cuda_ar_pipeline * pipeline,
+    ggml_backend_t        * backends,
+    int                     group);
+

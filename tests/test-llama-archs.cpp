@@ -1274,6 +1274,47 @@ static int32_t get_logits_mixed(
     return 0;
 }
 
+// Reading two ubatches at once must not change the results, except for the order in which the devices' parts of a sum
+// are added. Returns the NMSE, or infinity if something failed.
+static double check_leapfrog(llama_model * model, const std::vector<llama_token> & tokens) {
+    auto set_leapfrog = [](const char * value) {
+#ifdef _WIN32
+        _putenv_s("LLAMA_LEAPFROG", value);
+#else
+        setenv("LLAMA_LEAPFROG", value, 1);
+#endif
+    };
+    const char * env = getenv("LLAMA_LEAPFROG");
+    const std::string env_old = env ? env : "0";
+
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    std::vector<float> logits[2];
+    for (int i = 0; i < 2; i++) {
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx           = 0;
+        ctx_params.n_threads       = 4;
+        ctx_params.n_threads_batch = 4;
+        ctx_params.n_ubatch        = 32;
+        set_leapfrog(i == 0 ? "0" : "1");
+        llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+        set_leapfrog(env_old.c_str());
+        if (!lctx) {
+            return INFINITY;
+        }
+        // only the last token has outputs, as nothing may be read from the first ubatch of a pair
+        common_batch batch(lctx.get());
+        for (size_t pos = 0; pos < tokens.size(); pos++) {
+            batch.add(tokens[pos], pos, 0, pos + 1 == tokens.size());
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            return INFINITY;
+        }
+        const float * logits_last = llama_get_logits_ith(lctx.get(), -1);
+        logits[i].assign(logits_last, logits_last + n_vocab);
+    }
+    return nmse(logits[0], logits[1]);
+}
+
 static bool check_causal_attn_toggle(
         llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens) {
     const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
@@ -1880,6 +1921,17 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 status_nmse = "\033[1;31mFAIL\033[0m (toggle)";
                             }
                             test_ok = false;
+                        }
+
+                        if (!encode && dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && !dc.experts) {
+                            const double nmse_leapfrog = check_leapfrog(model_and_ctx_dev.first.get(), tokens);
+                            LOG_INF("%s: leapfrog: NMSE = %.2e\n", __func__, nmse_leapfrog);
+                            if (!(nmse_leapfrog <= 1e-8)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (leapfrog)";
+                                }
+                                test_ok = false;
+                            }
                         }
 
                         // the k-pool layout is updated in place when drafts are rejected

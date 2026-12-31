@@ -13,6 +13,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <vector>
 
 #if defined(__linux__) && !defined(GGML_USE_HIP)
 #include <dirent.h>
@@ -557,6 +558,50 @@ static __global__ void ggml_cuda_ar_boards_kernel(
 }
 #endif // GGML_CUDA_AR_BOARDS
 
+// ---------------------------------------------------------------------------
+// Kernels for the AllReduce beside the computing (ggml_cuda_ar_allreduce_begin)
+// ---------------------------------------------------------------------------
+template <typename T_dst, typename T_wire>
+static __global__ void ggml_cuda_ar_pack_kernel(const T_dst * src, T_wire * dst, int count) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        dst[i] = ggml_cuda_cast<T_wire>(src[i]);
+    }
+}
+
+template <typename T_dst, typename T_wire>
+static __global__ void ggml_cuda_ar_unpack_kernel(const T_wire * src, T_dst * dst, int count) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        dst[i] = ggml_cuda_cast<T_dst>(src[i]);
+    }
+}
+
+template <typename T>
+static __global__ void ggml_cuda_ar_add_mate_kernel(T * dst, const T * src, int count) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        dst[i] = ggml_cuda_cast<T>(ggml_cuda_cast<float>(dst[i]) + ggml_cuda_cast<float>(src[i]));
+    }
+}
+
+// Sums this GPU's values with those of n - 1 others, in the order of the ranks and
+// from T_wire, so that all get the same.  src holds the others' one after the other.
+// If the sum goes on to other GPUs (out), it is rounded to T_wire here as well.
+template <typename T_dst, typename T_wire>
+static __global__ void ggml_cuda_ar_sum_kernel(T_dst * dst, const T_wire * src, T_wire * out, int count, int n, int rank) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        const float own = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(dst[i]));
+        float sum = 0.0f;
+        for (int r = 0; r < n; ++r) {
+            sum += r == rank ? own : ggml_cuda_cast<float>(src[(size_t) (r < rank ? r : r - 1) * count + i]);
+        }
+        if (out) {
+            out[i] = ggml_cuda_cast<T_wire>(sum);
+            dst[i] = ggml_cuda_cast<T_dst>(out[i]);
+        } else {
+            dst[i] = ggml_cuda_cast<T_dst>(sum);
+        }
+    }
+}
+
 // Combined load-convert-add kernel.  The peer's contribution arrives as T_src
 // (which may be a lower-precision type than T_dst when the BF16 round-trip is
 // active).  For bit-equivalence between the two GPUs, dst is first rounded
@@ -704,7 +749,41 @@ struct ggml_cuda_ar_host_mapping {
     }
 };
 
+// Pieces of a tensor that go through ggml_cuda_ar_allreduce_begin one after the other if a GPU has a slow link,
+// so that it is used in both directions at once.  Every piece adds kernels, which wait for their turn beside the
+// computing, so that more of them, or any without a slow link, cost more than they give.
+static constexpr int    GGML_CUDA_AR_MAX_CHUNKS  = 2;
+static constexpr size_t GGML_CUDA_AR_CHUNK_BYTES = 256 * 1024;
+
+// One of the two groups whose AllReduces run beside the computing.
+struct ggml_cuda_ar_group {
+    // for each GPU
+    struct member {
+        cudaStream_t up   = nullptr; // from the GPU to host memory, and to the mate
+        cudaStream_t down = nullptr; // from host memory to the GPU
+        cudaEvent_t  app     = nullptr; // the computing before it is done
+        cudaEvent_t  swapped = nullptr; // the mate has this GPU's values
+        cudaEvent_t  sent    = nullptr; // the mate has the finished half
+        cudaEvent_t  done    = nullptr;
+        cudaEvent_t  staged[GGML_CUDA_AR_MAX_CHUNKS] = {}; // this GPU's values are in host memory
+        cudaEvent_t  summed[GGML_CUDA_AR_MAX_CHUNKS] = {}; // the sum of its slice is in host memory
+        char * from_mate = nullptr;
+        char * pack      = nullptr; // the values as they go to host memory
+        char * sum       = nullptr; // the sums, of its own slices and from host memory
+        char * recv      = nullptr; // the others' values for its slice of a chunk
+        ggml_cuda_ar_host_mapping host; // two slots of 2 * wire_bytes: values, then the slices' sums
+    };
+    size_t   bytes      = 0; // the largest tensor that fits, in its own type
+    size_t   wire_bytes = 0; // and in the type it is sent in
+    size_t   recv_bytes = 0;
+    uint64_t calls = 0;
+    bool     busy  = false;
+    member   gpus[GGML_CUDA_MAX_DEVICES];
+};
+
 struct ggml_cuda_ar_pipeline {
+    ggml_cuda_ar_group groups[2];
+
     int      n_devices;
     int      devices[GGML_CUDA_MAX_DEVICES];
     size_t   buf_bytes;    // bytes per device in host_buf[]
@@ -748,6 +827,9 @@ struct ggml_cuda_ar_pipeline {
     // writes to in this GPU's memory, a ring of staging buffers with the flags
     // behind them.
     bool     boards;            // there is at least one such pair
+    bool     boards_all;        // all GPUs are in such pairs
+    bool     slow[GGML_CUDA_MAX_DEVICES]; // a much slower link to host memory than the fastest GPU's, see ggml_cuda_ar_find_slow
+    bool     slow_known;
     bool     boards_large;      // that is also the fastest way for large tensors
     size_t   boards_threshold;  // chunks of at least this many bytes on the wire go that way
     int      mate[GGML_CUDA_MAX_DEVICES];
@@ -909,6 +991,7 @@ static void ggml_cuda_ar_boards_init(ggml_cuda_ar_pipeline * p) {
     }
     (void) cudaGetLastError();
     p->boards       = ok && pairs > 0;
+    p->boards_all   = p->boards && 2 * pairs == p->n_devices;
     p->boards_large = p->boards && 2 * pairs == p->n_devices && pairs <= GGML_CUDA_AR_BOARDS_LARGE_MAX;
     if (p->boards) {
         GGML_LOG_INFO("%s: %d pair(s) of GPUs on one board sum directly\n", __func__, pairs);
@@ -919,6 +1002,112 @@ static void ggml_cuda_ar_boards_init(ggml_cuda_ar_pipeline * p) {
 // ---------------------------------------------------------------------------
 // Init / free
 // ---------------------------------------------------------------------------
+
+static void ggml_cuda_ar_group_free(ggml_cuda_ar_pipeline * p, ggml_cuda_ar_group & g) {
+    // all of them first, as they wait for each other
+    for (int i = 0; i < p->n_devices; ++i) {
+        for (cudaStream_t stream : { g.gpus[i].up, g.gpus[i].down }) {
+            if (stream) {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+        }
+    }
+    for (int i = 0; i < p->n_devices; ++i) {
+        ggml_cuda_ar_group::member & m = g.gpus[i];
+        ggml_cuda_set_device(p->devices[i]);
+        m.host.free();
+        if (m.from_mate) {
+            CUDA_CHECK(cudaFree(m.from_mate)); // the others are parts of it
+        }
+        std::vector<cudaEvent_t> events = { m.app, m.swapped, m.sent, m.done };
+        events.insert(events.end(), std::begin(m.staged), std::end(m.staged));
+        events.insert(events.end(), std::begin(m.summed), std::end(m.summed));
+        for (cudaEvent_t ev : events) {
+            if (ev) {
+                CUDA_CHECK(cudaEventDestroy(ev));
+            }
+        }
+        for (cudaStream_t stream : { m.up, m.down }) {
+            if (stream) {
+                CUDA_CHECK(cudaStreamDestroy(stream));
+            }
+        }
+    }
+    g = {};
+}
+
+// A GPU in a slot with few lanes only sends its values and reads the sums, the others do the adding.
+static void ggml_cuda_ar_find_slow(ggml_cuda_ar_pipeline * p, ggml_cuda_ar_group & g) {
+    if (p->slow_known) {
+        return;
+    }
+    const size_t bytes = std::min({ g.recv_bytes, g.wire_bytes, (size_t) 4 * 1024 * 1024 });
+    double best[GGML_CUDA_MAX_DEVICES] = {};
+    double fastest = 0.0;
+    for (int i = 0; i < p->n_devices; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
+        // more than once, as an idle GPU may first have to raise the speed of its link
+        for (int k = 0; k < 4; ++k) {
+            const int64_t t0 = ggml_time_us();
+            CUDA_CHECK(cudaMemcpyAsync(g.gpus[i].recv, g.gpus[i].host.host, bytes, cudaMemcpyHostToDevice, g.gpus[i].down));
+            CUDA_CHECK(cudaStreamSynchronize(g.gpus[i].down));
+            best[i] = std::max(best[i], (double) bytes / std::max<int64_t>(ggml_time_us() - t0, 1));
+        }
+        fastest = std::max(fastest, best[i]);
+    }
+    for (int i = 0; i < p->n_devices; ++i) {
+        p->slow[i] = best[i] < fastest / 6;
+        if (p->slow[i]) {
+            GGML_LOG_INFO("%s: GPU %d is on a slow link (%.1f GB/s), the others do its part of the sums\n", __func__, p->devices[i], best[i] / 1000);
+        }
+    }
+    p->slow_known = true;
+}
+
+// Makes room for tensors of this many bytes.
+static bool ggml_cuda_ar_group_reserve(ggml_cuda_ar_pipeline * p, ggml_cuda_ar_group & g, size_t bytes, size_t wire_bytes) {
+    if (bytes <= g.bytes && wire_bytes <= g.wire_bytes) {
+        return true;
+    }
+    bytes      = GGML_PAD(std::max(bytes,      g.bytes),      1024 * 1024);
+    wire_bytes = GGML_PAD(std::max(wire_bytes, g.wire_bytes), 1024 * 1024);
+    ggml_cuda_ar_group_free(p, g);
+    // see n_chunks in ggml_cuda_ar_begin_impl
+    const size_t chunk_bytes = std::max(2 * GGML_CUDA_AR_CHUNK_BYTES, wire_bytes / GGML_CUDA_AR_MAX_CHUNKS) + 64;
+    const size_t recv_bytes  = std::max(wire_bytes, chunk_bytes * std::max(1, p->n_devices - 1));
+    const size_t mate_bytes  = p->boards_all ? GGML_PAD(bytes / 2, 1024) + 1024 : 0;
+    bool ok = true;
+    for (int i = 0; ok && i < p->n_devices; ++i) {
+        ggml_cuda_ar_group::member & m = g.gpus[i];
+        ggml_cuda_set_device(p->devices[i]);
+        ok = cudaStreamCreateWithFlags(&m.up,   cudaStreamNonBlocking) == cudaSuccess &&
+             cudaStreamCreateWithFlags(&m.down, cudaStreamNonBlocking) == cudaSuccess &&
+             cudaMalloc(reinterpret_cast<void **>(&m.from_mate), mate_bytes + 2 * wire_bytes + recv_bytes) == cudaSuccess &&
+             m.host.alloc(4 * wire_bytes) == cudaSuccess;
+        m.pack = m.from_mate + mate_bytes;
+        m.sum  = m.pack      + wire_bytes;
+        m.recv = m.sum       + wire_bytes;
+        std::vector<cudaEvent_t *> events = { &m.app, &m.swapped, &m.sent, &m.done };
+        for (int c = 0; c < GGML_CUDA_AR_MAX_CHUNKS; ++c) {
+            events.push_back(&m.staged[c]);
+            events.push_back(&m.summed[c]);
+        }
+        for (cudaEvent_t * ev : events) {
+            ok = ok && cudaEventCreateWithFlags(ev, cudaEventDisableTiming) == cudaSuccess;
+        }
+    }
+    if (!ok) {
+        (void) cudaGetLastError();
+        GGML_LOG_WARN("%s: no memory for sums beside the computing (%zu bytes)\n", __func__, bytes);
+        ggml_cuda_ar_group_free(p, g);
+        return false;
+    }
+    g.bytes      = bytes;
+    g.wire_bytes = wire_bytes;
+    g.recv_bytes = recv_bytes;
+    ggml_cuda_ar_find_slow(p, g);
+    return true;
+}
 
 ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
 
@@ -1096,6 +1285,10 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaStreamSynchronize(p->streams_h2d[i]));
         }
+    }
+
+    for (ggml_cuda_ar_group & g : p->groups) {
+        ggml_cuda_ar_group_free(p, g);
     }
 
     for (int i = 0; i < p->n_devices; ++i) {
@@ -1700,6 +1893,235 @@ bool ggml_cuda_ar_allreduce(
     return ok;
 }
 
+// ---------------------------------------------------------------------------
+// AllReduce beside the computing, with the copy engines
+//
+// The compute streams stay free: everything runs on the group's own streams, and
+// the few kernels there are short.
+//
+//   1. With boards of two GPUs only, mates send each other the half that the other
+//      one owns, and add it to their own.  Otherwise each GPU owns all of the tensor.
+//   2. The GPUs that own the same part sum it through host memory: two GPUs each read
+//      the other's values.  More than two take a slice each, sum it, and read the
+//      other finished slices, so that a tensor goes in less than twice per GPU.
+//      GPUs on slow links take no slice.
+//      With such a link this goes chunk by chunk, so that results come back while values still leave.
+//   3. Mates send each other the finished halves.
+// ---------------------------------------------------------------------------
+template <typename T_dst, typename T_wire>
+static void ggml_cuda_ar_begin_impl(ggml_cuda_ar_pipeline * p, ggml_cuda_ar_group & g, T_dst ** data, int64_t ne) {
+    const int  n      = p->n_devices;
+    const bool boards = p->boards_all;
+    const dim3 grid(64);
+    const dim3 block(256);
+
+    // the same slot is used again two calls later, by then all have read it, as they waited for each other in between
+    const size_t slot = (g.calls++ % 2) * 2 * g.wire_bytes;
+
+    const int64_t mid = std::min<int64_t>(GGML_PAD(ne / 2, 64), ne);
+    auto part_off = [&](int i) { return boards && p->mate[i] < i ? mid : (int64_t) 0; };
+    auto part_len = [&](int i) { return !boards ? ne : p->mate[i] < i ? ne - mid : mid; };
+
+    if (boards) {
+        for (int i = 0; i < n; ++i) {
+            const int m = p->mate[i];
+            ggml_cuda_set_device(p->devices[i]);
+            if (part_len(m) > 0) {
+                CUDA_CHECK(cudaMemcpyPeerAsync(g.gpus[m].from_mate, p->devices[m], data[i] + part_off(m), p->devices[i], part_len(m) * sizeof(T_dst), g.gpus[i].up));
+            }
+            CUDA_CHECK(cudaEventRecord(g.gpus[i].swapped, g.gpus[i].up));
+        }
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaStreamWaitEvent(g.gpus[i].up, g.gpus[p->mate[i]].swapped));
+            if (part_len(i) > 0) {
+                ggml_cuda_ar_add_mate_kernel<T_dst><<<grid, block, 0, g.gpus[i].up>>>(data[i] + part_off(i), reinterpret_cast<T_dst *>(g.gpus[i].from_mate), (int) part_len(i));
+            }
+            // for the case that there is nothing to do in host memory
+            CUDA_CHECK(cudaEventRecord(g.gpus[i].staged[0], g.gpus[i].up));
+            CUDA_CHECK(cudaStreamWaitEvent(g.gpus[i].down, g.gpus[i].staged[0]));
+        }
+    }
+
+    // the GPUs that own the same part, in the order of the ranks
+    for (int side = 0; side < (boards ? 2 : 1); ++side) {
+        std::vector<int> team;
+        std::vector<int> adders;
+        for (int i = 0; i < n; ++i) {
+            if (!boards || (p->mate[i] < i) == (side == 1)) {
+                team.push_back(i);
+                if (!p->slow[i]) {
+                    adders.push_back(i);
+                }
+            }
+        }
+        if (adders.empty()) {
+            adders = team;
+        }
+        const int     size     = (int) team.size();
+        const int64_t len      = part_len(team[0]);
+        const int64_t base     = part_off(team[0]);
+        const int     n_adders = (int) adders.size();
+        if (size < 2 || len == 0) {
+            continue;
+        }
+        const bool slices   = size > 2;
+        const int  max_c    = n_adders < size ? GGML_CUDA_AR_MAX_CHUNKS : 1;
+        const int  n_chunks = (int) std::min<int64_t>(max_c, std::max<int64_t>(1, len * sizeof(T_wire) / GGML_CUDA_AR_CHUNK_BYTES));
+        auto chunk_off = [&](int c)        { return len * c / n_chunks; };
+        auto slice_off = [&](int c, int a) { return chunk_off(c) + (chunk_off(c + 1) - chunk_off(c)) * a / n_adders; };
+        auto host_vals = [&](int i) { return reinterpret_cast<T_wire *>(g.gpus[i].host.host + slot); };
+        auto host_sums = [&](int i) { return reinterpret_cast<T_wire *>(g.gpus[i].host.host + slot + g.wire_bytes); };
+
+        for (const int i : team) {
+            ggml_cuda_ar_group::member & m = g.gpus[i];
+            ggml_cuda_set_device(p->devices[i]);
+            T_wire * pack = reinterpret_cast<T_wire *>(m.pack);
+            ggml_cuda_ar_pack_kernel<T_dst, T_wire><<<grid, block, 0, m.up>>>(data[i] + base, pack, (int) len);
+            for (int c = 0; c < n_chunks; ++c) {
+                const int64_t off   = chunk_off(c);
+                const int64_t count = chunk_off(c + 1) - off;
+                CUDA_CHECK(cudaMemcpyAsync(host_vals(i) + off, pack + off, count * sizeof(T_wire), cudaMemcpyDeviceToHost, m.up));
+                CUDA_CHECK(cudaEventRecord(m.staged[c], m.up));
+            }
+        }
+
+        // sums the values from host memory
+        auto add = [&](int k, int64_t off, int64_t count, int c) {
+            const int i = team[k];
+            ggml_cuda_ar_group::member & m = g.gpus[i];
+            ggml_cuda_set_device(p->devices[i]);
+            T_wire * in = reinterpret_cast<T_wire *>(m.recv);
+            int64_t  at = 0;
+            for (const int j : team) {
+                CUDA_CHECK(cudaStreamWaitEvent(m.down, g.gpus[j].staged[c])); // also its own, as it is overwritten now
+                if (j != i && count > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(in + at, host_vals(j) + off, count * sizeof(T_wire), cudaMemcpyHostToDevice, m.down));
+                    at += count;
+                }
+            }
+            if (count > 0) {
+                T_wire * out = slices ? reinterpret_cast<T_wire *>(m.sum) + off : nullptr;
+                ggml_cuda_ar_sum_kernel<T_dst, T_wire><<<grid, block, 0, m.down>>>(data[i] + base + off, in, out, (int) count, size, k);
+                if (slices) {
+                    CUDA_CHECK(cudaMemcpyAsync(host_sums(i) + off, out, count * sizeof(T_wire), cudaMemcpyDeviceToHost, m.down));
+                }
+            }
+            CUDA_CHECK(cudaEventRecord(m.summed[c], m.down));
+        };
+        // reads the sums of the other slices
+        auto fetch = [&](int i, int c) {
+            ggml_cuda_ar_group::member & m = g.gpus[i];
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaStreamWaitEvent(m.down, m.staged[c]));
+            T_wire * sum = reinterpret_cast<T_wire *>(m.sum);
+            for (int a = 0; a < n_adders; ++a) {
+                const int     j     = adders[a];
+                const int64_t off   = slice_off(c, a);
+                const int64_t count = slice_off(c, a + 1) - off;
+                if (j == i || count == 0) {
+                    continue;
+                }
+                CUDA_CHECK(cudaStreamWaitEvent(m.down, g.gpus[j].summed[c]));
+                CUDA_CHECK(cudaMemcpyAsync(sum + off, host_sums(j) + off, count * sizeof(T_wire), cudaMemcpyHostToDevice, m.down));
+            }
+            if (c == n_chunks - 1) {
+                // one kernel for all of it, as each has to wait for its turn beside the computing
+                ggml_cuda_ar_unpack_kernel<T_dst, T_wire><<<grid, block, 0, m.down>>>(sum, data[i] + base, (int) len);
+            }
+        };
+        // the sums of the next chunk before the results of this one, which the others are still working on
+        for (int c = 0; c <= n_chunks; ++c) {
+            for (int k = 0; c < n_chunks && k < size; ++k) {
+                if (!slices) {
+                    add(k, chunk_off(c), chunk_off(c + 1) - chunk_off(c), c);
+                    continue;
+                }
+                const auto it = std::find(adders.begin(), adders.end(), team[k]);
+                if (it != adders.end()) {
+                    const int a = (int) (it - adders.begin());
+                    add(k, slice_off(c, a), slice_off(c, a + 1) - slice_off(c, a), c);
+                }
+            }
+            for (int k = 0; slices && c > 0 && k < size; ++k) {
+                fetch(team[k], c - 1);
+            }
+        }
+    }
+
+    for (int i = 0; boards && i < n; ++i) {
+        const int m = p->mate[i];
+        ggml_cuda_set_device(p->devices[i]);
+        if (part_len(i) > 0) {
+            CUDA_CHECK(cudaMemcpyPeerAsync(data[m] + part_off(i), p->devices[m], data[i] + part_off(i), p->devices[i], part_len(i) * sizeof(T_dst), g.gpus[i].down));
+        }
+        CUDA_CHECK(cudaEventRecord(g.gpus[i].sent, g.gpus[i].down));
+    }
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
+        if (boards) {
+            CUDA_CHECK(cudaStreamWaitEvent(g.gpus[i].down, g.gpus[p->mate[i]].sent));
+        }
+        CUDA_CHECK(cudaEventRecord(g.gpus[i].done, g.gpus[i].down));
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool ggml_cuda_ar_allreduce_begin(
+        ggml_cuda_ar_pipeline * p, ggml_backend_t * backends, ggml_tensor ** tensors, int group, bool probe) {
+    GGML_ASSERT(group == 0 || group == 1);
+    ggml_cuda_ar_group & g = p->groups[group];
+
+    const int64_t ne     = ggml_nelements(tensors[0]);
+    const size_t  nbytes = ggml_nbytes(tensors[0]);
+    const bool    to_bf16 = tensors[0]->type == GGML_TYPE_F32 && p->bf16_threshold > 0 && nbytes >= p->bf16_threshold;
+    if (probe) {
+        return ggml_cuda_ar_group_reserve(p, g, nbytes, to_bf16 ? nbytes / 2 : nbytes);
+    }
+    GGML_ASSERT(nbytes <= g.bytes && !g.busy);
+
+    void * data[GGML_CUDA_MAX_DEVICES] = {};
+    for (int i = 0; i < p->n_devices; ++i) {
+        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+        ggml_cuda_set_device(p->devices[i]);
+        data[i] = tensors[i]->data;
+        if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            CUDA_CHECK(cudaMemsetAsync(data[i], 0, nbytes, cuda_ctx->stream()));
+        }
+        CUDA_CHECK(cudaEventRecord(g.gpus[i].app, cuda_ctx->stream()));
+        CUDA_CHECK(cudaStreamWaitEvent(g.gpus[i].up, g.gpus[i].app));
+    }
+    g.busy = true;
+
+    switch (tensors[0]->type) {
+        case GGML_TYPE_F32:
+            if (to_bf16) {
+                ggml_cuda_ar_begin_impl<float, nv_bfloat16>(p, g, reinterpret_cast<float **>(data), ne);
+            } else {
+                ggml_cuda_ar_begin_impl<float, float>(p, g, reinterpret_cast<float **>(data), ne);
+            }
+            break;
+        case GGML_TYPE_F16:  ggml_cuda_ar_begin_impl<half, half>(p, g, reinterpret_cast<half **>(data), ne);                      break;
+        case GGML_TYPE_BF16: ggml_cuda_ar_begin_impl<nv_bfloat16, nv_bfloat16>(p, g, reinterpret_cast<nv_bfloat16 **>(data), ne); break;
+        default: GGML_ABORT("unsupported type");
+    }
+    return true;
+}
+
+void ggml_cuda_ar_allreduce_wait(ggml_cuda_ar_pipeline * p, ggml_backend_t * backends, int group) {
+    ggml_cuda_ar_group & g = p->groups[group];
+    if (!g.busy) {
+        return;
+    }
+    for (int i = 0; i < p->n_devices; ++i) {
+        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        ggml_cuda_set_device(p->devices[i]);
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), g.gpus[i].done));
+    }
+    g.busy = false;
+}
+
 #else // defined(GGML_USE_MUSA)
 
 // MUSA lacks the host-mapped pinned-memory APIs (cudaHostAllocPortable
@@ -1715,6 +2137,11 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline *) {
 }
 bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tensor **) {
     return false;
+}
+bool ggml_cuda_ar_allreduce_begin(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tensor **, int, bool) {
+    return false;
+}
+void ggml_cuda_ar_allreduce_wait(ggml_cuda_ar_pipeline *, ggml_backend_t *, int) {
 }
 
 #endif // !defined(GGML_USE_MUSA)
