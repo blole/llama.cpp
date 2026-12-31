@@ -1256,7 +1256,7 @@
   "why": "new commits",
   "found": "2026-12-31T07:08:54Z",
   "judged": "2026-12-31T07:16:33Z",
-  "reason": "DFlash2 for Qwen4, where MTP is faster for us",
+  "reason": "DFlash2 for Qwen4, which we run with n-gram drafts",
   "verdict": "skip"
  },
  {

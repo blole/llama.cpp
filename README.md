@@ -123,4 +123,4 @@ A "skip" says nothing about the work, only that it does nothing for these cards.
 - [fork:tc-mb/llama.cpp](https://github.com/tc-mb/llama.cpp) `bench : check full standard GGUF with and without the upstream expert cache` (new commits; moe), 2 commits
   **skip**: its own expert format
 - [fork:tonyw/llama.cpp](https://github.com/tonyw/llama.cpp) `qwen4exp: improve DFlash2 handoff and context tuning` (new commits; drafts), 2 commits
-  **skip**: DFlash2 for Qwen4, where MTP is faster for us
+  **skip**: DFlash2 for Qwen4, which we run with n-gram drafts
