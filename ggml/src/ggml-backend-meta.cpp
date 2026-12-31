@@ -2795,8 +2795,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     }
 
                     ggml_tensor * sum = cgraph->nodes[i_other_delayed + 1];
-                    if (sum->op != GGML_OP_ADD ||
-                            !ggml_are_same_shape(node, other) || node->type != other->type || sum->type != node->type ||
+                    // the same for two results side by side: concat(AllReduce(a), AllReduce(b)) == AllReduce(concat(a, b))
+                    const bool is_add    = sum->op == GGML_OP_ADD && ggml_are_same_shape(node, other);
+                    const bool is_concat = sum->op == GGML_OP_CONCAT && ggml_get_op_params_i32(sum, 0) == 0;
+                    if (!(is_add || is_concat) || node->type != other->type || sum->type != node->type ||
                             !((sum->src[0] == node && sum->src[1] == other) ||
                               (sum->src[0] == other && sum->src[1] == node)) ||
                             ggml_backend_meta_get_split_state(sum, false).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
