@@ -7,15 +7,16 @@
 
 bool ggml_cuda_mul_mat_vec_fp32(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    static const bool enabled = [] {
+    // the most vectors at once: with two the int8 kernel is about as fast, with more it is faster
+    static const int max_vectors = [] {
         const char * env = getenv("GGML_CUDA_MMV_FP32");
-        return env == nullptr || atoi(env) != 0;
+        return env == nullptr ? 1 : atoi(env);
     }();
 
     const int cc      = ggml_cuda_info().devices[ctx.device].cc;
     const int type_id = src0->type == GGML_TYPE_Q4_K ? 0 : src0->type == GGML_TYPE_Q5_K ? 1 : src0->type == GGML_TYPE_Q6_K ? 2 : -1;
 
-    if (!enabled || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_DP4A || type_id < 0 ||
+    if (src1->ne[1] > max_vectors || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_DP4A || type_id < 0 ||
             src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
