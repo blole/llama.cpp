@@ -3,8 +3,9 @@
 Collected every morning by [inbox.py](../master/.github/inbox/inbox.py), and sorted by an agent, for our GTX 1070 Tis and Tesla M60s.
 A "skip" says nothing about the work, only that it does nothing for these cards.
 
-## Not sorted yet (0)
+## Not sorted yet (1)
 
+- [fork:tc-mb/llama.cpp](https://github.com/tc-mb/llama.cpp) `bench : isolate one folded expert layer and check legacy tensor bindings` (new commits; moe), 1 commit
 
 ## To try (2)
 

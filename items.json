@@ -1367,5 +1367,27 @@
   "judged": "2026-12-31T07:16:33Z",
   "reason": "keeps graphs of the expert cache allocated, still being written",
   "verdict": "watch"
+ },
+ {
+  "id": "fork:tc-mb/llama.cpp",
+  "about": [
+   "moe"
+  ],
+  "author": "geo-ghost",
+  "branches": [
+   "tmp/moe-cache-3pr-bench"
+  ],
+  "commits": [
+   {
+    "commit": "2a3df5f60569",
+    "title": "bench : isolate one folded expert layer and check legacy tensor bindings"
+   }
+  ],
+  "more": 0,
+  "text": "Signed-off-by: geo-ghost <geo_ghost@icloud.com>",
+  "title": "bench : isolate one folded expert layer and check legacy tensor bindings",
+  "url": "https://github.com/tc-mb/llama.cpp",
+  "why": "new commits",
+  "found": "2026-12-31T07:27:58Z"
  }
 ]
