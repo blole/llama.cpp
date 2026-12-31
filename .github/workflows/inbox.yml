@@ -4,8 +4,9 @@ name: inbox
 
 on:
   schedule:
-    # in UTC; GitHub often starts these late
-    - cron: "10 4 * * *"
+    # in UTC. GitHub starts ours up to 8 hours late, and the list is sorted at
+    # 06:23
+    - cron: "10 20 * * *"
   workflow_dispatch:
 
 permissions:
