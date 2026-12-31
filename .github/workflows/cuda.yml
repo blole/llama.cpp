@@ -39,63 +39,118 @@ permissions:
 env:
   # the same as docker/llama-cpp.Dockerfile's in thicket
   CUDA_IMAGE: docker.io/nvidia/cuda:12.8.1-devel-ubuntu24.04@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66
+  # the release that .github/build/cache.py keeps them in
+  CACHE_RELEASE: compiled
+  CACHE_DIR: /home/runner/cache
   CCACHE_DIR: /home/runner/cache/ccache
   CCACHE_MAXSIZE: 2G
   CCACHE_SLOPPINESS: time_macros
   NVCC_CACHE_DIR: /home/runner/cache/nvcc
   NVCC_CACHE_LOG: /home/runner/nvcc-cache.log
+  FRESH: ${{ github.event.client_payload.fresh }}
+  GH_TOKEN: ${{ github.token }}
+  SEGMENT: ${{ github.run_id }}-${{ github.run_attempt }}
 
 concurrency:
   group: cuda ${{ github.event.client_payload.commit || inputs.commit || github.event.pull_request.head.sha || 'master' }}
 
+# A small change is built by `build` alone. When much has to be compiled, it says
+# what, `compile` does that on several machines at once, and `finish` waits for
+# them and links (#66)
 jobs:
   build:
     # not strangers' pull requests: an agent reads those before anything runs
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # the same Ubuntu, and so the same g++ and glibc, as the image it runs in
-    runs-on: ubuntu-24.04
+    runs-on: &machine ubuntu-24.04
     timeout-minutes: 90
     env:
-      WANTED: ${{ github.event.client_payload.commit || inputs.commit || github.event.pull_request.head.sha || 'master' }}
+      WANTED: &wanted ${{ github.event.client_payload.commit || inputs.commit || github.event.pull_request.head.sha || 'master' }}
+    outputs:
+      commit: ${{ steps.share.outputs.commit }}
+      shares: ${{ steps.share.outputs.shares }}
+      segments: ${{ steps.share.outputs.segments }}
     steps:
       # this workflow's own files; what is built is fetched below
-      - uses: actions/checkout@v5
+      - &files
+        uses: actions/checkout@v5
         with:
           path: ci
           sparse-checkout: .github/build
       # nvcc and what llama.cpp links to, out of the 4 GB image
-      - id: toolkit
+      - &toolkit
+        id: toolkit
         uses: actions/cache/restore@v5
         with:
           path: /home/runner/toolkit
           key: toolkit-12.8.1-${{ hashFiles('ci/.github/build/toolkit.sh') }}
-      - if: steps.toolkit.outputs.cache-hit != 'true'
+      - &toolkit-make
+        if: steps.toolkit.outputs.cache-hit != 'true'
         run: ci/.github/build/toolkit.sh "$CUDA_IMAGE" /home/runner/toolkit
       - if: steps.toolkit.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: /home/runner/toolkit
           key: ${{ steps.toolkit.outputs.cache-primary-key }}
+      - id: setup
+        run: ci/.github/build/build.sh setup "$WANTED"
       # not for a build that shall show what they'd have changed
-      - if: "!github.event.client_payload.fresh"
-        uses: actions/cache/restore@v5
-        with:
-          path: /home/runner/cache
-          key: compiled-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: compiled-
-      - run: ci/.github/build/build.sh "$WANTED"
-        env:
-          FRESH: ${{ github.event.client_payload.fresh }}
-      - run: ci/.github/build/publish.sh ${{ github.event.client_payload.fresh && '-fresh' || '' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - &restore
+        if: "!env.FRESH && steps.setup.outputs.built != 'true'"
+        run: ci/.github/build/cache.py restore
+      - id: share
+        if: "!env.FRESH && steps.setup.outputs.built != 'true'"
+        run: ci/.github/build/build.sh share >>"$GITHUB_OUTPUT"
+      - if: steps.setup.outputs.built != 'true' && (env.FRESH || steps.share.outputs.shares == '[]')
+        run: ci/.github/build/build.sh all
+      - if: env.FRESH || steps.setup.outputs.built == 'true' || steps.share.outputs.shares == '[]'
+        run: ci/.github/build/publish.sh ${{ github.event.client_payload.fresh && '-fresh' || '' }}
       # also after a build that failed: what did compile needn't again
-      - if: always()
+      - if: always() && !env.FRESH && steps.share.outputs.shares == '[]'
         run: |
-          ci/.github/build/nvcc-cache.py --prune 21
-          du -sh /home/runner/cache
-      - if: always()
-        uses: actions/cache/save@v5
-        with:
-          path: /home/runner/cache
-          key: compiled-${{ github.run_id }}-${{ github.run_attempt }}
+          ci/.github/build/cache.py save "$SEGMENT.tar"
+          ci/.github/build/cache.py pack "$SEGMENT-packed.tar"
+
+  compile:
+    needs: build
+    if: needs.build.outputs.shares && needs.build.outputs.shares != '[]'
+    runs-on: *machine
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        share: ${{ fromJSON(needs.build.outputs.shares) }}
+    name: compile ${{ matrix.share.number }}
+    steps:
+      - *files
+      - *toolkit
+      - *toolkit-make
+      - id: setup
+        run: ci/.github/build/build.sh setup ${{ needs.build.outputs.commit }}
+      - *restore
+      - run: ci/.github/build/build.sh ${{ matrix.share.command }}
+      - run: ci/.github/build/cache.py save ${{ matrix.share.segment }}
+
+  finish:
+    needs: build
+    if: needs.build.outputs.shares && needs.build.outputs.shares != '[]'
+    runs-on: *machine
+    timeout-minutes: 90
+    env:
+      WANTED: *wanted
+    steps:
+      - *files
+      - *toolkit
+      - *toolkit-make
+      - id: setup
+        run: ci/.github/build/build.sh setup ${{ needs.build.outputs.commit }}
+      - *restore
+      - run: ci/.github/build/build.sh rest 0/3
+      - run: ci/.github/build/cache.py wait ${{ needs.build.outputs.segments }}
+      - id: all
+        run: ci/.github/build/build.sh all
+      - run: ci/.github/build/publish.sh
+      - if: always() && steps.all.outcome != 'skipped'
+        run: |
+          ci/.github/build/cache.py save "$SEGMENT.tar"
+          ci/.github/build/cache.py pack "$SEGMENT-packed.tar"
