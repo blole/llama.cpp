@@ -228,6 +228,13 @@ extern "C" {
     typedef void   (*ggml_backend_comm_free_t)(void * comm_ctx);
     typedef bool   (*ggml_backend_comm_allreduce_tensor_t)(void * comm_ctx, struct ggml_tensor ** tensors);
 
+    // AllReduce beside the backends' computing, for two groups of work that take turns (group 0 or 1).
+    // _begin starts it once the work queued so far is done, the backends may go on with other work meanwhile.
+    //   With probe it only tells whether it can take these tensors, and starts nothing.
+    // _wait makes the backends' later work wait for what _begin started for the group.
+    typedef bool   (*ggml_backend_comm_allreduce_tensor_begin_t)(void * comm_ctx, struct ggml_tensor ** tensors, int group, bool probe);
+    typedef void   (*ggml_backend_comm_allreduce_tensor_wait_t) (void * comm_ctx, int group);
+
     // Split buffer type for tensor parallelism (old)
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);
     // Set the number of threads for the backend

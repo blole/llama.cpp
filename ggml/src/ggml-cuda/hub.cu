@@ -38,13 +38,15 @@ static __global__ void ggml_cuda_hub_kernel(
         int                * consumed,
         int                  count,
         int                  token,
-        bool                 zero) {
+        bool                 zero,
+        bool                 contribute,
+        bool                 store) {
     constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
 
     const int gtid = blockIdx.x*blockDim.x + threadIdx.x;
     const int gnt  = gridDim.x*blockDim.x;
 
-    for (int i = gtid; i*ELEMS_PER_VEC < count; i += gnt) {
+    for (int i = gtid; contribute && i*ELEMS_PER_VEC < count; i += gnt) {
         const int off = i*ELEMS_PER_VEC;
         T_wire wire[ELEMS_PER_VEC];
         // the buffers have room for whole vectors, the tensor does not
@@ -58,9 +60,16 @@ static __global__ void ggml_cuda_hub_kernel(
     __syncthreads();
 
     if (threadIdx.x == 0) {
-        *(volatile int *) (arrival + blockIdx.x*GGML_BACKEND_HUB_STRIDE) = token;
-        __threadfence_system();
-        ggml_cuda_hub_wait(ready, token);
+        if (contribute) {
+            *(volatile int *) (arrival + blockIdx.x*GGML_BACKEND_HUB_STRIDE) = token;
+            __threadfence_system();
+        }
+        if (store) {
+            ggml_cuda_hub_wait(ready, token);
+        }
+    }
+    if (!store) {
+        return;
     }
     __syncthreads();
     __threadfence_system();
@@ -161,7 +170,8 @@ void ggml_backend_cuda_hub_free(ggml_backend_hub * hub) {
 }
 
 void ggml_backend_cuda_hub_launch(ggml_backend_hub * hub, ggml_backend_t * backends, ggml_tensor ** tensors,
-                                  int64_t offset, int64_t count, enum ggml_type wire_type, int slot, int token) {
+                                  int64_t offset, int64_t count, enum ggml_type wire_type, int slot, int token,
+                                  bool contribute, bool store) {
     const auto * priv = (const ggml_cuda_hub_priv *) hub->priv;
     auto to_dev = [&](const volatile int * p) {
         return (int *) (priv->signals.dev + ((const uint8_t *) p - priv->signals.host));
@@ -181,11 +191,11 @@ void ggml_backend_cuda_hub_launch(ggml_backend_hub * hub, ggml_backend_t * backe
 
         if (wire_type == GGML_TYPE_BF16) {
             ggml_cuda_hub_kernel<nv_bfloat16><<<GGML_CUDA_HUB_BLOCKS, GGML_CUDA_HUB_BLOCK_SIZE, 0, cuda_ctx->stream()>>>(
-                data, (nv_bfloat16 *) contrib, (const nv_bfloat16 *) result, arrival, ready, consumed, (int) count, token, zero);
+                data, (nv_bfloat16 *) contrib, (const nv_bfloat16 *) result, arrival, ready, consumed, (int) count, token, zero, contribute, store);
         } else {
             GGML_ASSERT(wire_type == GGML_TYPE_F32);
             ggml_cuda_hub_kernel<float><<<GGML_CUDA_HUB_BLOCKS, GGML_CUDA_HUB_BLOCK_SIZE, 0, cuda_ctx->stream()>>>(
-                data, (float *) contrib, (const float *) result, arrival, ready, consumed, (int) count, token, zero);
+                data, (float *) contrib, (const float *) result, arrival, ready, consumed, (int) count, token, zero, contribute, store);
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -198,7 +208,7 @@ ggml_backend_hub * ggml_backend_cuda_hub_init(ggml_backend_t *, size_t, size_t, 
 }
 void ggml_backend_cuda_hub_free(ggml_backend_hub *) {
 }
-void ggml_backend_cuda_hub_launch(ggml_backend_hub *, ggml_backend_t *, ggml_tensor **, int64_t, int64_t, enum ggml_type, int, int) {
+void ggml_backend_cuda_hub_launch(ggml_backend_hub *, ggml_backend_t *, ggml_tensor **, int64_t, int64_t, enum ggml_type, int, int, bool, bool) {
 }
 
 #endif // !GGML_USE_MUSA

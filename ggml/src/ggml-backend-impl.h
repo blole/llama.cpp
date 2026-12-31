@@ -114,6 +114,16 @@ extern "C" {
     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
     GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
 
+    // Leapfrog: run two graphs at once, computing a part of one while the reduced results of the other travel between
+    // the devices. The graphs need compute buffers of their own, and what the first one writes to shared memory (e.g.
+    // the KV cache) is there when the second one reads it.
+    //   if (_begin(b)) { compute the first graph; _next(b); compute the second graph; _end(b); }
+    // The first graph is only kept until the second one comes. If the two can't take turns they run one after the other.
+    // _begin returns false if the devices can't reduce beside their computing.
+    GGML_API bool             ggml_backend_meta_leapfrog_begin(ggml_backend_t meta_backend);
+    GGML_API void             ggml_backend_meta_leapfrog_next (ggml_backend_t meta_backend);
+    GGML_API enum ggml_status ggml_backend_meta_leapfrog_end  (ggml_backend_t meta_backend);
+
     // copy n matrices of src, from matrix i_src on, to dst, from matrix i_dst on, each device copies its slice
     // returns false if the devices have different slices of src and dst
     GGML_API bool ggml_backend_meta_copy_matrices_async(ggml_backend_t meta_backend,

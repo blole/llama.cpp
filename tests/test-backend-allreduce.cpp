@@ -3,6 +3,7 @@
 //   - native:   ggml_backend_comm_allreduce_tensor of the device backend (all devices must share one backend reg)
 //   - nccl:     CUDA/HIP comm with GGML_CUDA_ALLREDUCE=nccl (only if built with NCCL/RCCL)
 //   - internal: CUDA/HIP comm with GGML_CUDA_ALLREDUCE=internal
+//   - begin:    ggml_backend_comm_allreduce_tensor_begin and _wait, with two groups under way at the same time
 //   - generic:  copy + ADD butterfly with the public backend API, same as the meta backend fallback
 // "test" mode compares the result on every rank with a reference sum, "perf" mode measures the throughput.
 
@@ -36,12 +37,16 @@ struct ar_method {
     std::string  name;
     bool         native;    // true: backend comm API, false: copy + ADD butterfly
     const char * cuda_mode; // value of GGML_CUDA_ALLREDUCE during comm init, nullptr: keep the env as is
+    bool         begin = false; // through _begin and _wait
 };
 
 struct ar_comm {
     void *                               ctx       = nullptr;
     ggml_backend_comm_free_t             free_fn   = nullptr;
     ggml_backend_comm_allreduce_tensor_t allreduce = nullptr;
+
+    ggml_backend_comm_allreduce_tensor_begin_t begin = nullptr;
+    ggml_backend_comm_allreduce_tensor_wait_t  wait  = nullptr;
 
     ~ar_comm() {
         if (ctx != nullptr && free_fn != nullptr) {
@@ -90,6 +95,9 @@ static std::vector<ar_method> group_methods(const std::vector<ggml_backend_t> & 
         } else {
             methods.push_back({"native", true, nullptr});
         }
+        if (ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_tensor_begin") != nullptr) {
+            methods.push_back({"begin", true, reg_is_cuda(reg) ? "internal" : nullptr, true});
+        }
     }
     methods.push_back({"generic", false, nullptr});
     return methods;
@@ -103,6 +111,8 @@ static std::unique_ptr<ar_comm> ar_comm_init(const ar_method & method, std::vect
     auto comm      = std::make_unique<ar_comm>();
     comm->free_fn   = (ggml_backend_comm_free_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_free");
     comm->allreduce = (ggml_backend_comm_allreduce_tensor_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_tensor");
+    comm->begin     = (ggml_backend_comm_allreduce_tensor_begin_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_tensor_begin");
+    comm->wait      = (ggml_backend_comm_allreduce_tensor_wait_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_tensor_wait");
     if (comm_init == nullptr || comm->free_fn == nullptr || comm->allreduce == nullptr) {
         return nullptr;
     }
@@ -227,7 +237,27 @@ static void allreduce_generic(const std::vector<ggml_backend_t> & backends, ar_t
     }
 }
 
-static bool run_allreduce(const ar_method & method, ar_comm * comm, const std::vector<ggml_backend_t> & backends, ar_tensors & at) {
+// at2: tensors of the second group, only for method.begin
+static bool run_allreduce(
+        const ar_method & method, ar_comm * comm, const std::vector<ggml_backend_t> & backends, ar_tensors & at, ar_tensors * at2 = nullptr) {
+    if (method.begin) {
+        GGML_ASSERT(comm->begin != nullptr && comm->wait != nullptr);
+        ar_tensors * groups[2] = { &at, at2 };
+        for (int group = 0; group < 2; group++) {
+            if (groups[group] && !comm->begin(comm->ctx, groups[group]->t.data(), group, /*probe =*/ true)) {
+                return false;
+            }
+        }
+        for (int group = 0; group < 2; group++) {
+            if (groups[group] && !comm->begin(comm->ctx, groups[group]->t.data(), group, /*probe =*/ false)) {
+                return false;
+            }
+        }
+        for (int group = 0; group < 2; group++) {
+            comm->wait(comm->ctx, group); // must also be fine for a group that has nothing under way
+        }
+        return true;
+    }
     if (method.native) {
         return comm->allreduce(comm->ctx, at.t.data());
     }
@@ -296,6 +326,18 @@ static ar_result test_allreduce(
     if (!at.init(backends, type, ne, method.native ? 0 : generic_n_steps(n))) {
         return AR_UNSUPPORTED;
     }
+    ar_tensors at2; // the same values with the ranks in reverse order
+    if (method.begin && !at2.init(backends, type, ne, 0)) {
+        return AR_UNSUPPORTED;
+    }
+    auto set_input = [&](size_t j, const void * data, bool active) {
+        for (ggml_tensor * t : { at.t[j], method.begin ? at2.t[n - 1 - j] : nullptr }) {
+            if (t != nullptr) {
+                ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
+                t->flags = active ? t->flags | GGML_TENSOR_FLAG_COMPUTE : t->flags & ~GGML_TENSOR_FLAG_COMPUTE;
+            }
+        }
+    };
 
     std::vector<double>  ref(ne, 0.0);
     std::vector<double>  abs_sum(ne, 0.0);
@@ -308,8 +350,7 @@ static ar_result test_allreduce(
             // an inactive rank must count as zero, NaN makes any use of its data visible
             std::fill(xf.begin(), xf.end(), NAN);
             convert_from_f32(type, xf.data(), raw.data(), ne);
-            ggml_backend_tensor_set(at.t[j], raw.data(), 0, nbytes);
-            at.t[j]->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+            set_input(j, raw.data(), false);
             continue;
         }
 
@@ -318,8 +359,7 @@ static ar_result test_allreduce(
             xf[i] = (float) (splitmix64(state) >> 40) * (2.0f / (1 << 24)) - 1.0f;
         }
         convert_from_f32(type, xf.data(), raw.data(), ne);
-        ggml_backend_tensor_set(at.t[j], raw.data(), 0, nbytes);
-        at.t[j]->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        set_input(j, raw.data(), true);
 
         // the reference uses the inputs after the rounding to the tensor type
         convert_to_f32(type, raw.data(), xf.data(), ne);
@@ -330,7 +370,7 @@ static ar_result test_allreduce(
         }
     }
 
-    if (!run_allreduce(method, comm, backends, at)) {
+    if (!run_allreduce(method, comm, backends, at, method.begin ? &at2 : nullptr)) {
         return AR_UNSUPPORTED;
     }
     synchronize_all(backends);
@@ -345,8 +385,9 @@ static ar_result test_allreduce(
     float        first_bad_val  = 0.0f;
     std::vector<uint8_t> raw0(nbytes);
 
-    for (size_t j = 0; j < n; j++) {
-        ggml_backend_tensor_get(at.t[j], raw.data(), 0, nbytes);
+    const size_t n_results = method.begin ? 2*n : n;
+    for (size_t j = 0; j < n_results; j++) {
+        ggml_backend_tensor_get(j < n ? at.t[j] : at2.t[j - n], raw.data(), 0, nbytes);
         convert_to_f32(type, raw.data(), xf.data(), ne);
 
         double err_sq = 0.0;
@@ -368,8 +409,8 @@ static ar_result test_allreduce(
         }
         nmse_max = std::max(nmse_max, in_sq > 0.0 ? err_sq/in_sq : err_sq);
 
-        if (j == 0) {
-            raw0 = raw;
+        if (j % n == 0) {
+            raw0 = raw; // the groups add in different orders
         } else {
             for (int64_t i = 0; i < ne; i++) {
                 n_differ += memcmp(raw.data() + i*type_size, raw0.data() + i*type_size, type_size) != 0;
@@ -390,7 +431,7 @@ static ar_result test_allreduce(
         info += buf;
         if (first_bad_rank >= 0) {
             snprintf(buf, sizeof(buf), " first_bad=[rank %d, i=%" PRId64 ", got %g, expected %g]",
-                first_bad_rank, first_bad_i, first_bad_val, ref[first_bad_i]);
+                first_bad_rank % (int) n, first_bad_i, first_bad_val, ref[first_bad_i]);
             info += buf;
         }
     }
@@ -481,7 +522,7 @@ static void usage(char ** argv) {
     printf("  -d <dev,...>       devices to build the groups from, a device can be given more than once\n");
     printf("                     (default: all GPU devices)\n");
     printf("  -n <n,...>         group sizes to test (default: 2 up to the number of devices)\n");
-    printf("  -m <method,...>    methods to test: native, nccl, internal, generic (default: all available)\n");
+    printf("  -m <method,...>    methods to test: native, nccl, internal, begin, generic (default: all available)\n");
     printf("  -t <type,...>      tensor types: f32, f16, bf16 (default: all)\n");
     printf("  -s <ne,...>        number of elements per tensor (default: depends on mode)\n");
     printf("  --perf-time <ms>   target time per perf case (default: 200)\n");

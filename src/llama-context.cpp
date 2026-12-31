@@ -16,6 +16,7 @@
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
+#include "../ggml/src/ggml-backend-impl.h" // the meta backend
 
 #include <algorithm>
 #include <cinttypes>
@@ -1402,6 +1403,8 @@ void llama_context::sched_reserve() {
         }
     }
 
+    leapfrog_reserve(max_nodes, mctx.get());
+
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
         ggml_backend_t             backend = backend_ptrs[i];
         ggml_backend_buffer_type_t buft    = backend_buft[i];
@@ -1436,6 +1439,58 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+}
+
+void llama_context::leapfrog_reserve(size_t max_nodes, const llama_memory_context_i * mctx) {
+    leapfrog = nullptr;
+
+    const char * env = getenv("LLAMA_LEAPFROG");
+    if (env == nullptr || atoi(env) == 0 || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR || model.no_alloc() ||
+            !memory || moe_cache || sched_child || cparams.training || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+        return;
+    }
+    ggml_backend_t backend_meta = nullptr;
+    for (ggml_backend_t backend : backend_ptrs) {
+        if (ggml_backend_is_meta(backend)) {
+            backend_meta = backend;
+        }
+    }
+    if (backend_meta == nullptr) {
+        return;
+    }
+
+    if (!sched_leapfrog || sched_leapfrog_max_nodes < max_nodes) {
+        sched_leapfrog.reset(ggml_backend_sched_new(
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, /*.parallel =*/ false, cparams.op_offload));
+        sched_leapfrog_max_nodes = max_nodes;
+    }
+    for (auto & res : gf_res_leapfrog) {
+        if (!res) {
+            res = std::make_unique<llm_graph_result>(max_nodes);
+        }
+        res->set_max_nodes(max_nodes);
+        res->reset();
+    }
+
+    leapfrog_swap();
+    const bool ok = graph_reserve(std::min(cparams.n_ctx, cparams.n_ubatch), cparams.n_seq_max, 1, mctx) != nullptr;
+    leapfrog_swap();
+
+    if (!ok) {
+        LLAMA_LOG_WARN("%s: no memory for a second ubatch, reading one at a time\n", __func__);
+        sched_leapfrog.reset();
+        return;
+    }
+    leapfrog = backend_meta;
+    LLAMA_LOG_INFO("%s: reading two ubatches at once, %s compute buffer size = %8.2f MiB\n", __func__,
+            ggml_backend_name(backend_meta), ggml_backend_sched_get_buffer_size(sched_leapfrog.get(), backend_meta)/1024.0/1024.0);
+}
+
+void llama_context::leapfrog_swap() {
+    std::swap(sched,       sched_leapfrog);
+    std::swap(gf_res_prev, gf_res_leapfrog);
+    // the meta backend frees the tensors of the graphs before the last one, so neither of a pair is reused
+    gf_res_prev_active = nullptr;
 }
 
 void llama_context::synchronize() {
@@ -3219,6 +3274,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    // nothing may be read from the first ubatch of a pair
+    const bool can_leapfrog = leapfrog != nullptr && cparams.cb_eval == nullptr &&
+        !cparams.embeddings && !cparams.embeddings_nextn && !layer_inp_dev && !write_h_nextn && !inject_src && !state_src && n_dfly == 0 &&
+        std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; });
+    // for fewer tokens the exchange is too short to be worth it
+    const uint32_t n_leapfrog_min = 32;
+    bool leapfrog_second = false;
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -3240,7 +3303,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        const bool leapfrog_first = !leapfrog_second && can_leapfrog && n_outputs == 0 && ubatch.n_tokens >= n_leapfrog_min &&
+            n_tokens_prev + ubatch.n_tokens < n_tokens_all && ggml_backend_meta_leapfrog_begin(leapfrog);
+        if (leapfrog_first) {
+            leapfrog_swap();
+        } else if (leapfrog_second) {
+            ggml_backend_meta_leapfrog_next(leapfrog);
+        }
+
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        if (leapfrog_first) {
+            leapfrog_swap();
+        }
+        if (leapfrog_second || (leapfrog_first && !res)) {
+            const ggml_status status_first = ggml_backend_meta_leapfrog_end(leapfrog);
+            if (res && status_first != GGML_STATUS_SUCCESS) {
+                status = status_first;
+                res    = nullptr;
+            }
+        }
+        leapfrog_second = leapfrog_first && res;
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module

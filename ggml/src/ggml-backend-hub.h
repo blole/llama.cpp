@@ -42,6 +42,8 @@ typedef ggml_backend_hub * (*ggml_backend_hub_init_t)(ggml_backend_t * backends,
 // "ggml_backend_hub_free", once every reduction has its result
 typedef void (*ggml_backend_hub_free_t)(ggml_backend_hub * hub);
 // "ggml_backend_hub_launch": queues steps 1 and 3 for `count` floats from element `offset` of each device's tensor.
+// With only one of them the devices can do other work in between, step 3 has to be queued later with the same arguments.
 // The contributions and the result are in wire_type (F32 or BF16). A tensor without the compute flag contributes zeros.
 typedef void (*ggml_backend_hub_launch_t)(ggml_backend_hub * hub, ggml_backend_t * backends, ggml_tensor ** tensors,
-                                          int64_t offset, int64_t count, enum ggml_type wire_type, int slot, int token);
+                                          int64_t offset, int64_t count, enum ggml_type wire_type, int slot, int token,
+                                          bool contribute, bool store);
