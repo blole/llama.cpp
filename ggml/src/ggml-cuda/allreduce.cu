@@ -13,6 +13,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #if defined(__linux__) && !defined(GGML_USE_HIP)
@@ -602,6 +603,66 @@ static __global__ void ggml_cuda_ar_sum_kernel(T_dst * dst, const T_wire * src, 
     }
 }
 
+// Values in 8 bits: blocks of them share a scale.
+struct ggml_cuda_ar_q8 {
+    static constexpr int N = 32;
+    float  scale;
+    int8_t q[N];
+};
+
+static __device__ __forceinline__ void ggml_cuda_ar_to_q8(const float * x, int n, ggml_cuda_ar_q8 & out) {
+    float max = 0.0f;
+    bool  finite = true;
+    for (int k = 0; k < n; ++k) {
+        max    = fmaxf(max, fabsf(x[k]));
+        finite = finite && isfinite(x[k]);
+    }
+    const float scale = finite ? max / 127.0f : NAN;
+    const float inv   = scale > 0.0f ? 1.0f / scale : 0.0f;
+    out.scale = scale;
+    for (int k = 0; k < ggml_cuda_ar_q8::N; ++k) {
+        out.q[k] = k < n ? (int8_t) fmaxf(-127.0f, fminf(127.0f, rintf(x[k] * inv))) : 0;
+    }
+}
+
+static __global__ void ggml_cuda_ar_pack_q8_kernel(const float * src, ggml_cuda_ar_q8 * dst, int count) {
+    constexpr int N = ggml_cuda_ar_q8::N;
+    for (int b = blockIdx.x * blockDim.x + threadIdx.x; b * N < count; b += gridDim.x * blockDim.x) {
+        ggml_cuda_ar_to_q8(src + b * N, min(N, count - b * N), dst[b]);
+    }
+}
+
+static __global__ void ggml_cuda_ar_unpack_q8_kernel(const ggml_cuda_ar_q8 * src, float * dst, int count) {
+    constexpr int N = ggml_cuda_ar_q8::N;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        dst[i] = src[i / N].scale * src[i / N].q[i % N];
+    }
+}
+
+// where the values of the ranks are
+struct ggml_cuda_ar_srcs {
+    const void * data[GGML_CUDA_MAX_DEVICES];
+    bool         q8  [GGML_CUDA_MAX_DEVICES];
+};
+
+// Sums this GPU's values with those of n - 1 others, some of them in 8 bits, and leaves the sum in 8 bits.
+template <typename T_wire>
+static __global__ void ggml_cuda_ar_sum_q8_kernel(const float * own, ggml_cuda_ar_srcs srcs, ggml_cuda_ar_q8 * out, int count, int n, int rank) {
+    constexpr int N = ggml_cuda_ar_q8::N;
+    for (int b = blockIdx.x * blockDim.x + threadIdx.x; b * N < count; b += gridDim.x * blockDim.x) {
+        const int m = min(N, count - b * N);
+        float sum[N] = {};
+        for (int r = 0; r < n; ++r) {
+            const ggml_cuda_ar_q8 * q = static_cast<const ggml_cuda_ar_q8 *>(srcs.data[r]) + b;
+            const T_wire          * w = static_cast<const T_wire *>(srcs.data[r]) + b * N;
+            for (int k = 0; k < m; ++k) {
+                sum[k] += r == rank ? own[b * N + k] : srcs.q8[r] ? q->scale * q->q[k] : ggml_cuda_cast<float>(w[k]);
+            }
+        }
+        ggml_cuda_ar_to_q8(sum, m, out[b]);
+    }
+}
+
 // Combined load-convert-add kernel.  The peer's contribution arrives as T_src
 // (which may be a lower-precision type than T_dst when the BF16 round-trip is
 // active).  For bit-equivalence between the two GPUs, dst is first rounded
@@ -830,6 +891,9 @@ struct ggml_cuda_ar_pipeline {
     bool     boards_all;        // all GPUs are in such pairs
     bool     slow[GGML_CUDA_MAX_DEVICES]; // a much slower link to host memory than the fastest GPU's, see ggml_cuda_ar_find_slow
     bool     slow_known;
+    // GGML_CUDA_AR_SLOW_Q8=1: with a slow link the sums in host memory and that GPU's values are in 8 bits
+    // (ggml_cuda_ar_allreduce_begin, tensors from bf16_threshold on)
+    bool     slow_q8;
     bool     boards_large;      // that is also the fastest way for large tensors
     size_t   boards_threshold;  // chunks of at least this many bytes on the wire go that way
     int      mate[GGML_CUDA_MAX_DEVICES];
@@ -1073,7 +1137,7 @@ static bool ggml_cuda_ar_group_reserve(ggml_cuda_ar_pipeline * p, ggml_cuda_ar_g
     wire_bytes = GGML_PAD(std::max(wire_bytes, g.wire_bytes), 1024 * 1024);
     ggml_cuda_ar_group_free(p, g);
     // see n_chunks in ggml_cuda_ar_begin_impl
-    const size_t chunk_bytes = std::max(2 * GGML_CUDA_AR_CHUNK_BYTES, wire_bytes / GGML_CUDA_AR_MAX_CHUNKS) + 64;
+    const size_t chunk_bytes = std::max(2 * GGML_CUDA_AR_CHUNK_BYTES, wire_bytes / GGML_CUDA_AR_MAX_CHUNKS) + 256;
     const size_t recv_bytes  = std::max(wire_bytes, chunk_bytes * std::max(1, p->n_devices - 1));
     const size_t mate_bytes  = p->boards_all ? GGML_PAD(bytes / 2, 1024) + 1024 : 0;
     bool ok = true;
@@ -1150,6 +1214,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         p->devices[i] = devices[i];
         p->mate[i]    = -1;
     }
+    p->slow_q8 = ggml_cuda_ar_env_u64("GGML_CUDA_AR_SLOW_Q8", 0) != 0;
     p->boards_threshold = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BOARDS_THRESHOLD", GGML_CUDA_AR_BOARDS_THRESHOLD_DEFAULT);
 
     // Per-device streams and event pools.
@@ -1906,10 +1971,11 @@ bool ggml_cuda_ar_allreduce(
 //      other finished slices, so that a tensor goes in less than twice per GPU.
 //      GPUs on slow links take no slice.
 //      With such a link this goes chunk by chunk, so that results come back while values still leave.
+//      In 8 bits (GGML_CUDA_AR_SLOW_Q8) all GPUs read the sums from there, so that they get the same.
 //   3. Mates send each other the finished halves.
 // ---------------------------------------------------------------------------
 template <typename T_dst, typename T_wire>
-static void ggml_cuda_ar_begin_impl(ggml_cuda_ar_pipeline * p, ggml_cuda_ar_group & g, T_dst ** data, int64_t ne) {
+static void ggml_cuda_ar_begin_impl(ggml_cuda_ar_pipeline * p, ggml_cuda_ar_group & g, T_dst ** data, int64_t ne, bool q8 = false) {
     const int  n      = p->n_devices;
     const bool boards = p->boards_all;
     const dim3 grid(64);
@@ -1965,23 +2031,36 @@ static void ggml_cuda_ar_begin_impl(ggml_cuda_ar_pipeline * p, ggml_cuda_ar_grou
         if (size < 2 || len == 0) {
             continue;
         }
-        const bool slices   = size > 2;
+        const bool slices   = size > 2 || q8;
         const int  max_c    = n_adders < size ? GGML_CUDA_AR_MAX_CHUNKS : 1;
         const int  n_chunks = (int) std::min<int64_t>(max_c, std::max<int64_t>(1, len * sizeof(T_wire) / GGML_CUDA_AR_CHUNK_BYTES));
-        auto chunk_off = [&](int c)        { return len * c / n_chunks; };
-        auto slice_off = [&](int c, int a) { return chunk_off(c) + (chunk_off(c + 1) - chunk_off(c)) * a / n_adders; };
-        auto host_vals = [&](int i) { return reinterpret_cast<T_wire *>(g.gpus[i].host.host + slot); };
-        auto host_sums = [&](int i) { return reinterpret_cast<T_wire *>(g.gpus[i].host.host + slot + g.wire_bytes); };
+        // in 8 bits everything starts at a block of values
+        auto to_block  = [&](int64_t off)  { return q8 && off < len ? off / ggml_cuda_ar_q8::N * ggml_cuda_ar_q8::N : off; };
+        auto chunk_off = [&](int c)        { return to_block(len * c / n_chunks); };
+        auto slice_off = [&](int c, int a) { return a == n_adders ? chunk_off(c + 1) : to_block(chunk_off(c) + (chunk_off(c + 1) - chunk_off(c)) * a / n_adders); };
+        // bytes of so many values
+        auto bytes_of  = [&](bool in_q8, int64_t count) -> size_t {
+            return in_q8 ? (count + ggml_cuda_ar_q8::N - 1) / ggml_cuda_ar_q8::N * sizeof(ggml_cuda_ar_q8) : count * sizeof(T_wire);
+        };
+        auto vals_q8   = [&](int i) { return q8 && p->slow[i]; };
+        auto host_vals = [&](int i) { return g.gpus[i].host.host + slot; };
+        auto host_sums = [&](int i) { return g.gpus[i].host.host + slot + g.wire_bytes; };
 
         for (const int i : team) {
             ggml_cuda_ar_group::member & m = g.gpus[i];
             ggml_cuda_set_device(p->devices[i]);
-            T_wire * pack = reinterpret_cast<T_wire *>(m.pack);
-            ggml_cuda_ar_pack_kernel<T_dst, T_wire><<<grid, block, 0, m.up>>>(data[i] + base, pack, (int) len);
+            const bool in_q8 = vals_q8(i);
+            if constexpr (std::is_same_v<T_dst, float>) {
+                if (in_q8) {
+                    ggml_cuda_ar_pack_q8_kernel<<<grid, block, 0, m.up>>>(data[i] + base, reinterpret_cast<ggml_cuda_ar_q8 *>(m.pack), (int) len);
+                }
+            }
+            if (!in_q8) {
+                ggml_cuda_ar_pack_kernel<T_dst, T_wire><<<grid, block, 0, m.up>>>(data[i] + base, reinterpret_cast<T_wire *>(m.pack), (int) len);
+            }
             for (int c = 0; c < n_chunks; ++c) {
-                const int64_t off   = chunk_off(c);
-                const int64_t count = chunk_off(c + 1) - off;
-                CUDA_CHECK(cudaMemcpyAsync(host_vals(i) + off, pack + off, count * sizeof(T_wire), cudaMemcpyDeviceToHost, m.up));
+                const size_t off = bytes_of(in_q8, chunk_off(c));
+                CUDA_CHECK(cudaMemcpyAsync(host_vals(i) + off, m.pack + off, bytes_of(in_q8, chunk_off(c + 1) - chunk_off(c)), cudaMemcpyDeviceToHost, m.up));
                 CUDA_CHECK(cudaEventRecord(m.staged[c], m.up));
             }
         }
@@ -1991,20 +2070,32 @@ static void ggml_cuda_ar_begin_impl(ggml_cuda_ar_pipeline * p, ggml_cuda_ar_grou
             const int i = team[k];
             ggml_cuda_ar_group::member & m = g.gpus[i];
             ggml_cuda_set_device(p->devices[i]);
-            T_wire * in = reinterpret_cast<T_wire *>(m.recv);
-            int64_t  at = 0;
-            for (const int j : team) {
+            ggml_cuda_ar_srcs srcs = {};
+            size_t at = 0;
+            for (int r = 0; r < size; ++r) {
+                const int j = team[r];
                 CUDA_CHECK(cudaStreamWaitEvent(m.down, g.gpus[j].staged[c])); // also its own, as it is overwritten now
                 if (j != i && count > 0) {
-                    CUDA_CHECK(cudaMemcpyAsync(in + at, host_vals(j) + off, count * sizeof(T_wire), cudaMemcpyHostToDevice, m.down));
-                    at += count;
+                    const size_t bytes = bytes_of(vals_q8(j), count);
+                    CUDA_CHECK(cudaMemcpyAsync(m.recv + at, host_vals(j) + bytes_of(vals_q8(j), off), bytes, cudaMemcpyHostToDevice, m.down));
+                    srcs.data[r] = m.recv + at;
+                    srcs.q8[r]   = vals_q8(j);
+                    // ggml_cuda_ar_sum_kernel expects them right after each other
+                    at += q8 ? GGML_PAD(bytes, 64) : bytes;
                 }
             }
             if (count > 0) {
-                T_wire * out = slices ? reinterpret_cast<T_wire *>(m.sum) + off : nullptr;
-                ggml_cuda_ar_sum_kernel<T_dst, T_wire><<<grid, block, 0, m.down>>>(data[i] + base + off, in, out, (int) count, size, k);
+                char * out = slices ? m.sum + bytes_of(q8, off) : nullptr;
+                if constexpr (std::is_same_v<T_dst, float>) {
+                    if (q8) {
+                        ggml_cuda_ar_sum_q8_kernel<T_wire><<<grid, block, 0, m.down>>>(data[i] + base + off, srcs, reinterpret_cast<ggml_cuda_ar_q8 *>(out), (int) count, size, k);
+                    }
+                }
+                if (!q8) {
+                    ggml_cuda_ar_sum_kernel<T_dst, T_wire><<<grid, block, 0, m.down>>>(data[i] + base + off, reinterpret_cast<T_wire *>(m.recv), reinterpret_cast<T_wire *>(out), (int) count, size, k);
+                }
                 if (slices) {
-                    CUDA_CHECK(cudaMemcpyAsync(host_sums(i) + off, out, count * sizeof(T_wire), cudaMemcpyDeviceToHost, m.down));
+                    CUDA_CHECK(cudaMemcpyAsync(host_sums(i) + bytes_of(q8, off), out, bytes_of(q8, count), cudaMemcpyDeviceToHost, m.down));
                 }
             }
             CUDA_CHECK(cudaEventRecord(m.summed[c], m.down));
@@ -2014,20 +2105,26 @@ static void ggml_cuda_ar_begin_impl(ggml_cuda_ar_pipeline * p, ggml_cuda_ar_grou
             ggml_cuda_ar_group::member & m = g.gpus[i];
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaStreamWaitEvent(m.down, m.staged[c]));
-            T_wire * sum = reinterpret_cast<T_wire *>(m.sum);
             for (int a = 0; a < n_adders; ++a) {
                 const int     j     = adders[a];
-                const int64_t off   = slice_off(c, a);
-                const int64_t count = slice_off(c, a + 1) - off;
+                const size_t  off   = bytes_of(q8, slice_off(c, a));
+                const int64_t count = slice_off(c, a + 1) - slice_off(c, a);
                 if (j == i || count == 0) {
                     continue;
                 }
                 CUDA_CHECK(cudaStreamWaitEvent(m.down, g.gpus[j].summed[c]));
-                CUDA_CHECK(cudaMemcpyAsync(sum + off, host_sums(j) + off, count * sizeof(T_wire), cudaMemcpyHostToDevice, m.down));
+                CUDA_CHECK(cudaMemcpyAsync(m.sum + off, host_sums(j) + off, bytes_of(q8, count), cudaMemcpyHostToDevice, m.down));
             }
             if (c == n_chunks - 1) {
                 // one kernel for all of it, as each has to wait for its turn beside the computing
-                ggml_cuda_ar_unpack_kernel<T_dst, T_wire><<<grid, block, 0, m.down>>>(sum, data[i] + base, (int) len);
+                if constexpr (std::is_same_v<T_dst, float>) {
+                    if (q8) {
+                        ggml_cuda_ar_unpack_q8_kernel<<<grid, block, 0, m.down>>>(reinterpret_cast<ggml_cuda_ar_q8 *>(m.sum), data[i] + base, (int) len);
+                    }
+                }
+                if (!q8) {
+                    ggml_cuda_ar_unpack_kernel<T_dst, T_wire><<<grid, block, 0, m.down>>>(reinterpret_cast<T_wire *>(m.sum), data[i] + base, (int) len);
+                }
             }
         };
         // the sums of the next chunk before the results of this one, which the others are still working on
@@ -2097,7 +2194,8 @@ bool ggml_cuda_ar_allreduce_begin(
     switch (tensors[0]->type) {
         case GGML_TYPE_F32:
             if (to_bf16) {
-                ggml_cuda_ar_begin_impl<float, nv_bfloat16>(p, g, reinterpret_cast<float **>(data), ne);
+                const bool q8 = p->slow_q8 && std::any_of(p->slow, p->slow + p->n_devices, [](bool slow) { return slow; });
+                ggml_cuda_ar_begin_impl<float, nv_bfloat16>(p, g, reinterpret_cast<float **>(data), ne, q8);
             } else {
                 ggml_cuda_ar_begin_impl<float, float>(p, g, reinterpret_cast<float **>(data), ne);
             }

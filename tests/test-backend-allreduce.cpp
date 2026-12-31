@@ -376,6 +376,9 @@ static ar_result test_allreduce(
     synchronize_all(backends);
 
     const double bound_scale = (n + 1)*unit_roundoff(type);
+    // in 8 bits the error is relative to the largest of a block of values, which are at most 1 here
+    const char * slow_q8     = method.begin ? getenv("GGML_CUDA_AR_SLOW_Q8") : nullptr;
+    const double bound_q8    = slow_q8 != nullptr && atoi(slow_q8) != 0 && type == GGML_TYPE_F32 ? (n + 1)*n/254.0 : 0.0;
     double       nmse_max    = 0.0;
     int64_t      n_bad       = 0;
     int64_t      n_nonfinite = 0;
@@ -395,7 +398,7 @@ static ar_result test_allreduce(
             const double err = (double) xf[i] - ref[i];
             const bool finite = std::isfinite(xf[i]);
             n_nonfinite += !finite;
-            if (!finite || std::fabs(err) > bound_scale*abs_sum[i]) {
+            if (!finite || std::fabs(err) > std::max(bound_scale*abs_sum[i], bound_q8)) {
                 if (n_bad == 0) {
                     first_bad_rank = (int) j;
                     first_bad_i    = i;
