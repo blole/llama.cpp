@@ -3357,7 +3357,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_status status;
 
         const bool leapfrog_first = !leapfrog_second && can_leapfrog && n_tokens_prev + ubatch.n_tokens < n_tokens_all &&
-            (leapfrog_halves || (leapfrog_prompts && n_outputs == 0 && ubatch.n_tokens >= n_leapfrog_min)) &&
+            ((leapfrog_halves && !getenv("TEST_HALVES")) || (leapfrog_prompts && n_outputs == 0 && ubatch.n_tokens >= n_leapfrog_min)) &&
             ggml_backend_meta_leapfrog_begin(leapfrog);
         if (leapfrog_first) {
             leapfrog_swap();
