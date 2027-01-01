@@ -654,7 +654,7 @@ struct moe_cache_reader {
         size_t          n_need; // bytes that must be read, less than size at the end of the file
         size_t          align;
         uint8_t       * buf;    // the slot, nullptr if the piece is uploaded from src
-        ggml_tensor   * dst;
+        ggml_tensor   * dst;    // nullptr if the piece is only copied to host_dst, which the workers do
         size_t          dst_offs;
         const uint8_t * src;
         uint8_t       * host_dst;
@@ -676,6 +676,7 @@ struct moe_cache_reader {
 
     std::vector<file> files;
     std::unordered_map<ggml_backend_t, stage> stages;
+    size_t align_max = 1;
     bool   ok    = true; // false after a failed read, then the uploads read through mmap
     size_t bytes = 0;    // read with direct I/O
 
@@ -733,6 +734,7 @@ struct moe_cache_reader {
             LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files, direct I/O is not used\n", __func__);
             return;
         }
+        this->align_max = align_max;
         for (ggml_backend_t backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
@@ -762,7 +764,11 @@ struct moe_cache_reader {
         for (int32_t i = 0; i < n_threads; ++i) {
             workers.emplace_back([this] { worker(); });
         }
-        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
+        if (backends.empty()) {
+            LLAMA_LOG_INFO("%s: reading the experts into the host tier with direct I/O, %d threads\n", __func__, n_threads);
+        } else {
+            LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
+        }
 #else
         GGML_UNUSED(model);
         GGML_UNUSED(backends);
@@ -854,6 +860,7 @@ struct moe_cache_reader {
     }
 
     void worker() {
+        std::vector<uint8_t> tmp; // for the pieces that are not uploaded
         std::unique_lock<std::mutex> lock(mutex);
         for (;;) {
             cv_work.wait(lock, [this] { return stop || n_taken < n_ready; });
@@ -861,12 +868,63 @@ struct moe_cache_reader {
                 return;
             }
             const size_t i = n_taken++;
-            const piece p = pieces[i];
+            piece p = pieces[i];
             lock.unlock();
+            if (p.dst == nullptr) {
+                tmp.resize(slot_size + align_max);
+                p.buf = (uint8_t *) GGML_PAD((uintptr_t) tmp.data(), align_max);
+            }
             const bool res = read_piece(p);
+            if (p.dst == nullptr) {
+                memcpy(p.host_dst, res ? p.buf + p.skew : p.src, p.n);
+            }
             lock.lock();
             state[i] = res ? 1 : 2;
             cv_done.notify_all();
+        }
+    }
+
+    void add_pieces(const file & f, const range & r) {
+        for (size_t done = 0; done < r.size; ) {
+            const size_t offs   = (r.src - f.addr) + done;
+            const size_t skew   = offs & (f.align - 1);
+            const size_t n      = std::min(r.size - done, slot_size - skew);
+            const size_t n_read = GGML_PAD(skew + n, f.align);
+            const size_t start  = offs - skew;
+            pieces.push_back({ f.fd, start, n_read, std::min(n_read, f.size - start), f.align, nullptr, r.dst, r.offs + done, r.src + done,
+                r.host_dst != nullptr ? r.host_dst + done : nullptr, skew, n });
+            done += n;
+        }
+    }
+
+    // copies the ranges to their host_dst
+    void read(const std::vector<range> & ranges) {
+        // the workers are idle between reads
+        pieces.clear();
+        for (const range & r : ranges) {
+            const file * f = ok ? find(r.src, r.size) : nullptr;
+            if (f == nullptr) {
+                memcpy(r.host_dst, r.src, r.size);
+                continue;
+            }
+            add_pieces(*f, r);
+        }
+        if (pieces.empty()) {
+            return;
+        }
+        std::unique_lock<std::mutex> lock(mutex);
+        state.assign(pieces.size(), 0);
+        n_taken = 0;
+        n_ready = pieces.size();
+        cv_work.notify_all();
+        cv_done.wait(lock, [&] { return std::find(state.begin(), state.end(), 0) == state.end(); });
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            if (state[i] == 1) {
+                bytes += pieces[i].n;
+            } else if (ok) {
+                LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
+                ok = false;
+            }
         }
     }
 
@@ -895,16 +953,7 @@ struct moe_cache_reader {
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
                 continue;
             }
-            for (size_t done = 0; done < r.size; ) {
-                const size_t offs   = (r.src - f->addr) + done;
-                const size_t skew   = offs & (f->align - 1);
-                const size_t n      = std::min(r.size - done, slot_size - skew);
-                const size_t n_read = GGML_PAD(skew + n, f->align);
-                const size_t start  = offs - skew;
-                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done,
-                    r.host_dst != nullptr ? r.host_dst + done : nullptr, skew, n });
-                done += n;
-            }
+            add_pieces(*f, r);
         }
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -1200,6 +1249,8 @@ struct llama_moe_cache::impl {
             bool    dev_newer  = false; // the graphs since the last download may have changed the cache on the device
             int64_t counts[2]  = {};    // hits and misses of the device at the last download
         } dev;
+
+        bool host_lookup = false; // the host looks up the layers of the group within the graph, see struct host_lookup
     };
 
     struct layer {
@@ -1317,8 +1368,32 @@ struct llama_moe_cache::impl {
         std::atomic<bool>   failed{false};
     } hp;
 
+    // with a tensor split, if the devices cannot look up the cache themselves, because the host has to read experts from the model files
+    // or some devices only have whole experts (see llama_moe_resident): the devices give the selected experts to the host, which calls lookup(),
+    // and copy the missing experts from the host memory that it tells (see ggml_internal_host_lookup and ggml_internal_cache_fill)
+    // the state of the cache stays on the host, and the graph is not split, so the devices never wait for the thread that computes the graph
+    struct host_lookup {
+        // a lookup in a graph: the selected experts are at host, the result of build_host_lookup behind them
+        struct call {
+            impl    * cache    = nullptr;
+            int32_t   il       = -1;
+            int64_t   n_ids    = 0;
+            uint8_t * host     = nullptr; // nullptr if the graphs are only measured
+            int64_t   n_called = 0;
+        };
+
+        std::vector<call> calls; // [n_layer*max_in_graph]
+        ggml_backend_buffer_ptr buf;
+        int32_t n_devices = 1;     // that call lookup() for a layer, the first call does the work for all
+        bool    pending   = false; // a graph can still call lookup()
+        size_t  n_lookups = 0;
+        std::mutex mutex;          // each device can have a thread of its own for the calls
+    } hl;
+
     std::unique_ptr<moe_cache_reader> reader;
+    std::unique_ptr<moe_cache_reader> tier_reader; // reads the misses of the lookups by the host within the graph into the host tier
     std::vector<moe_cache_reader::range> uploads;
+    std::vector<moe_cache_reader::range> reads; // of lookup() into the host tier
     moe_cache_pins pins;
     std::vector<uint8_t> staging; // see read_upload
 
@@ -1371,6 +1446,27 @@ struct llama_moe_cache::impl {
 
     int32_t n_layer_main = 0; // without the nextn layers
 
+    // the host memory that the devices of a backend read fast, nullptr if there is none for all of them
+    // the devices that only have whole experts do not matter: nothing is copied to them
+    static ggml_backend_buffer_type_t host_buffer_type(const llama_model & model, ggml_backend_t backend) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        if (!model.moe_resident || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_META) {
+            return ggml_backend_dev_host_buffer_type(dev);
+        }
+        ggml_backend_buffer_type_t res = nullptr;
+        for (size_t j = 0; j < ggml_backend_meta_n_backends(backend); ++j) {
+            if (model.moe_resident->has_device(j)) {
+                continue;
+            }
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(ggml_backend_meta_simple_backend(backend, j)));
+            if (buft == nullptr || (res != nullptr && buft != res)) {
+                return nullptr;
+            }
+            res = buft;
+        }
+        return res;
+    }
+
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t host_size, const float * cache_split) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)), host_size(host_size),
             n_layer_main((int32_t) model.hparams.n_layer()) {
@@ -1381,7 +1477,7 @@ struct llama_moe_cache::impl {
                 auto & d = devices.emplace_back();
                 d.backend   = backends[i];
                 d.buft      = bufts[i];
-                d.host_buft = model.no_host() ? nullptr : ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backends[i]));
+                d.host_buft = model.no_host() ? nullptr : host_buffer_type(model, backends[i]);
                 if (d.host_buft == nullptr) {
                     d.host_buft = ggml_backend_cpu_buffer_type();
                 }
@@ -1910,12 +2006,19 @@ struct llama_moe_cache::impl {
                 if (env_direct_io != nullptr && *env_direct_io != '\0') {
                     direct_io = atoi(env_direct_io) != 0;
                 }
-                // the pieces of the reader do not end at whole experts, which the meta backend needs to split them
-                direct_io = direct_io && !tensor_parallel;
+                // the pieces of the reader do not end at whole experts, which the meta backend needs to split them,
+                // so with a tensor split only the host tier is read with direct I/O (see lookup())
+                const bool has_tier = std::any_of(devices.begin(), devices.end(), [](const device & d) { return d.host_buf_size > 0; });
+                direct_io = direct_io && (!tensor_parallel || has_tier);
                 LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
                     mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
                     env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
-                if (direct_io) {
+                if (direct_io && tensor_parallel) {
+                    tier_reader = std::make_unique<moe_cache_reader>(model, std::vector<ggml_backend_t>());
+                    if (tier_reader->files.empty()) {
+                        tier_reader.reset();
+                    }
+                } else if (direct_io) {
                     std::vector<ggml_backend_t> cache_backends;
                     for (const device & d : devices) {
                         if (d.host_bytes > 0) {
@@ -1938,6 +2041,9 @@ struct llama_moe_cache::impl {
                 continue;
             }
             init_dev((int32_t) ig, no_alloc);
+        }
+        if (tensor_parallel && cpu_share_q == 0 && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0)) {
+            init_host_lookup(no_alloc);
         }
 
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
@@ -2027,6 +2133,9 @@ struct llama_moe_cache::impl {
         // the device is done after the downloads, also with the calls of serve()
         for (group & g : groups) {
             download(g);
+            if (g.host_lookup && hl.pending) {
+                ggml_backend_synchronize(devices[g.id].backend);
+            }
         }
         hp.backend.reset();
         if (hp.threadpool != nullptr) {
@@ -2350,6 +2459,229 @@ struct llama_moe_cache::impl {
         return res;
     }
 
+    // the rows of the result of build_host_lookup
+    static int64_t host_lookup_rows(const group & g) {
+        return 2 + 2*(int64_t) g.ref.size();
+    }
+
+    // the lookup of the selected experts of a layer by the host, within the graph: I32 [n_ids, 2 + 2*n_tensors]
+    // the slot of each selected expert (-1 if the host leaves it out, because a device keeps it), if it has to be copied to that slot (else -1),
+    // then for each expert tensor the addresses to copy from (I64)
+    ggml_tensor * build_host_lookup(ggml_context * ctx, const group & g, int32_t il, ggml_tensor * ids, int64_t n_tokens) {
+        ggml_tensor * args[] = { ids, g.banks[0] };
+        ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ggml_nelements(ids), host_lookup_rows(g), 1, 1, args, 2, nullptr, 1,
+            const_cast<char *>("ggml_internal_host_lookup"));
+        host_lookup::call & c = hl.calls[il*max_in_graph + n_tokens - 1];
+        GGML_ASSERT(c.host == nullptr || c.n_ids == ggml_nelements(ids));
+        const int64_t addr[3] = { (intptr_t) c.host, c.host != nullptr ? (intptr_t) &lookup_fn : 0, (intptr_t) &c };
+        memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], addr, sizeof(addr));
+        return res;
+    }
+
+    // the devices copy the experts that build_host_lookup found missing to the cached experts of tensor ip, see build_fill
+    ggml_tensor * build_host_fill(ggml_context * ctx, int32_t ip, ggml_tensor * cached, ggml_tensor * lookup) const {
+        ggml_tensor * res = ggml_custom_inplace(ctx, lookup, &cached, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // the experts are the rows
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = 2 + 2*ip;
+        return res;
+    }
+
+    // called once by each device, in the order of its graph
+    static void lookup_fn(void * user) {
+        host_lookup::call * c = (host_lookup::call *) user;
+        c->cache->lookup(*c);
+    }
+
+    // reads the experts in reads, all at the same time
+    void read_tier() {
+        if (tier_reader) {
+            tier_reader->read(reads);
+            return;
+        }
+        if (reads.size() > 1) {
+            llama_memory_ranges ranges;
+            for (const auto & r : reads) {
+                ranges.push_back({ r.src, r.size });
+            }
+            llama_prefetch(std::move(ranges));
+        }
+        for (const auto & r : reads) {
+            memcpy(r.host_dst, r.src, r.size);
+        }
+    }
+
+    // what copy() does for a split graph, but the devices copy the experts
+    // the experts of a layer are used before the next layer selects its own, as the sum over the devices is in between,
+    // so nothing that a device still reads is replaced
+    void lookup(host_lookup::call & c) {
+        std::lock_guard<std::mutex> lock(hl.mutex);
+        if (c.n_called++ % hl.n_devices != 0) {
+            return;
+        }
+        hl.n_lookups++;
+        const layer & l      = layers[c.il];
+        const int32_t pil    = l.phys_il >= 0 ? l.phys_il : c.il;
+        group &       g      = groups[l.ig];
+        const int32_t n_used = l.n_used;
+
+        const int32_t * sel = (const int32_t *) c.host;
+        ids.assign(sel, sel + c.n_ids);
+        if (trace != nullptr) {
+            write_trace(c.il, n_used);
+        }
+
+        size_t n_hit = 0;
+        if (!g.lru.plan(pil, ids.data(), ids.size(), c.n_ids/n_used, n_used, 0, [](size_t) { return (size_t) 0; }, fills, cpu, n_hit)) {
+            GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", c.il);
+        }
+
+        const group & gt       = host_tier(g);
+        const bool    use_tier = gt.n_host_slots > 0;
+        if (use_tier && !fills.empty()) {
+            if (!prepare_host_cache(pil, g, fills)) {
+                GGML_ABORT("the host tier of the MoE cache is too small for the experts selected in layer %d", c.il);
+            }
+            reads.clear();
+            for (size_t i = 0; i < fills.size(); ++i) {
+                for (size_t ip = 0; host_miss[i] != 0 && ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w = l.experts[ip];
+                    reads.push_back({ nullptr, 0, (const uint8_t *) w->data + fills[i].expert*w->nb[2], w->nb[2],
+                        gt.host_slot(ip, gt.host_lru.slot_map[pil][fills[i].expert]) });
+                    stats_host.reads++;
+                    stats_host.bytes += w->nb[2];
+                }
+            }
+            read_tier();
+        }
+
+        const int32_t * slot_map = (const int32_t *) l.slot_map->data;
+        int32_t * slots = (int32_t *) (c.host + GGML_PAD(c.n_ids*sizeof(int32_t), 64));
+        int32_t * copy  = slots + c.n_ids;
+        int64_t * addr  = (int64_t *) (copy + c.n_ids);
+        for (int64_t i = 0; i < c.n_ids; ++i) {
+            const int32_t e = ids[i];
+            slots[i] = layers[pil].resident != nullptr && layers[pil].resident[e] ? -1 : slot_map[e];
+            copy[i]  = -1;
+        }
+        size_t bytes = 0;
+        for (const auto & f : fills) {
+            // each missing expert is copied once, also if several tokens select it
+            const int64_t i = std::find(ids.begin(), ids.end(), f.expert) - ids.begin();
+            copy[i] = f.expert;
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                const uint8_t * src = use_tier ? gt.host_slot(ip, gt.host_lru.slot_map[pil][f.expert]) : (const uint8_t *) w->data + f.expert*w->nb[2];
+                addr[ip*c.n_ids + i] = (intptr_t) src;
+                bytes += w->nb[2];
+            }
+        }
+
+        stats_small.hits   += n_hit;
+        stats_small.misses += fills.size();
+        stats_small.bytes  += bytes;
+    }
+
+    // the calls for the groups that the devices do not look up themselves
+    void init_host_lookup(bool no_alloc) {
+        std::vector<bool> use(groups.size(), false);
+        ggml_backend_buffer_type_t buft = nullptr;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            if (g.dev.ok || !g.host || g.n_slots == 0 ||
+                    std::any_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; })) {
+                continue;
+            }
+            // all the experts that the devices copy have to be in memory that they can read
+            ggml_backend_buffer_type_t buft_g = devices[g.id].host_buft;
+            bool ok = buft_g != ggml_backend_cpu_buffer_type();
+            if (g.n_host_slots > 0) {
+                ok = ok && g.n_host_slots >= n_expert_used && std::all_of(g.host_chunks.begin(), g.host_chunks.end(), [&](const group::host_chunk & c) {
+                    return no_alloc || ggml_backend_buffer_get_type(c.buf.get()) == buft_g;
+                });
+            } else {
+                for (int32_t il : g.layers) {
+                    for (const ggml_tensor * w : layers[il].experts) {
+                        ok = ok && ggml_backend_buffer_get_type(w->buffer) == buft_g;
+                    }
+                }
+            }
+            if (ok) {
+                use[ig] = true;
+                buft    = buft_g;
+            } else {
+                LLAMA_LOG_DEBUG("%s: %zu layers: the experts to copy are not in memory that the devices can read, or the host tier has too few slots (%d)\n", __func__,
+                    g.layers.size(), g.n_host_slots);
+            }
+        }
+        if (buft == nullptr) {
+            return;
+        }
+
+        // the devices with a part of the cache, the others leave out the lookup
+        const group & g0 = groups[std::find(use.begin(), use.end(), true) - use.begin()];
+        ggml_backend_t backend = devices[g0.id].backend;
+        hl.n_devices = 0;
+        for (size_t j = 0; j < ggml_backend_meta_n_backends(backend); ++j) {
+            hl.n_devices += no_alloc || ggml_nelements(ggml_backend_meta_get_simple_tensor(g0.banks[0], j)) > 0;
+        }
+
+        size_t n_tensors = 0;
+        for (const group & g : groups) {
+            n_tensors = std::max(n_tensors, g.ref.size());
+        }
+        const size_t size = GGML_PAD(max_in_graph*n_expert_used*sizeof(int32_t), 64) + GGML_PAD((2 + 2*n_tensors)*max_in_graph*n_expert_used*sizeof(int32_t), 64);
+        hl.calls.resize(layers.size()*max_in_graph);
+        if (!no_alloc) {
+            hl.buf.reset(ggml_backend_buft_alloc_buffer(buft, hl.calls.size()*size));
+            if (!hl.buf) {
+                return;
+            }
+        }
+        for (size_t i = 0; i < hl.calls.size(); ++i) {
+            hl.calls[i].cache = this;
+            hl.calls[i].il    = (int32_t) (i/max_in_graph);
+            hl.calls[i].n_ids = (int64_t) (i%max_in_graph + 1)*n_expert_used;
+            hl.calls[i].host  = no_alloc ? nullptr : (uint8_t *) ggml_backend_buffer_get_base(hl.buf.get()) + i*size;
+        }
+
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            if (!use[ig]) {
+                continue;
+            }
+            ggml_context_ptr ctx = init_ctx(2 + g.ref.size());
+            ggml_tensor * sel    = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_expert_used);
+            ggml_tensor * lookup = build_host_lookup(ctx.get(), g, g.layers.front(), sel, 1);
+            bool ok = ggml_backend_supports_op(devices[g.id].backend, lookup);
+            for (size_t ip = 0; ok && ip < g.ref.size(); ++ip) {
+                ok = ggml_backend_supports_op(devices[g.id].backend, build_host_fill(ctx.get(), (int32_t) ip, g.banks[ip], lookup));
+            }
+            if (!ok) {
+                LLAMA_LOG_DEBUG("%s: %zu layers: the devices cannot copy the experts within the graph\n", __func__, g.layers.size());
+                continue;
+            }
+            g.host_lookup = true;
+            LLAMA_LOG_INFO("%s: %zu layers: the host looks up the experts of ubatches of up to %d tokens within the graph\n", __func__, g.layers.size(),
+                (int) max_host_lookup(g));
+        }
+    }
+
+    // the largest ubatch whose experts always fit in the cache and in the host tier
+    static int64_t max_host_lookup(const group & g, int32_t n_used) {
+        const int64_t n_slots = g.n_host_slots > 0 ? std::min(g.n_slots, g.n_host_slots) : g.n_slots;
+        return n_slots >= g.lru.n_expert ? max_in_graph : std::min<int64_t>(max_in_graph, n_slots/n_used);
+    }
+
+    int64_t max_host_lookup(const group & g) const {
+        return max_host_lookup(g, n_expert_used);
+    }
+
+    // true if the host looks up the experts of the layers of group ig within the graph g, see lookup_in_graph
+    bool lookup_on_host(const llm_graph_context & g, int32_t ig) const {
+        const int64_t n_tokens = g.ubatch.n_tokens;
+        return groups[ig].host_lookup && g.cparams.cb_eval == nullptr && n_tokens >= 1 && n_tokens <= max_host_lookup(groups[ig]);
+    }
+
     static ggml_context_ptr init_ctx(size_t n_tensors) {
         ggml_init_params params = {
             /*.mem_size   =*/ n_tensors*ggml_tensor_overhead(),
@@ -2588,6 +2920,29 @@ struct llama_moe_cache::impl {
         int32_t ig;
         bool in_graph;
         bool spare = false; // host_threads_spare when the graph was built
+    };
+
+    // before a graph is computed that uses the cache in another way than lookup(), the graphs that call it have to be done
+    struct host_lookup_input : public llm_graph_input_i {
+        host_lookup_input(impl * cache, int32_t ig, bool on_host) : cache(cache), ig(ig), on_host(on_host) {}
+
+        void set_input(const llama_ubatch * ubatch) override {
+            GGML_UNUSED(ubatch);
+            if (on_host) {
+                cache->hl.pending = true;
+            } else if (cache->hl.pending) {
+                ggml_backend_synchronize(cache->devices[cache->groups[ig].id].backend);
+            }
+        }
+
+        bool can_reuse(const llm_graph_params & params) override {
+            GGML_UNUSED(params);
+            return true;
+        }
+
+        impl * cache;
+        int32_t ig;
+        bool on_host;
     };
 
     // true if the graph g looks up the experts of the layers of group ig within the graph
@@ -3502,8 +3857,10 @@ struct llama_moe_cache::impl {
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
-        if (reader) {
-            LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
+        for (const auto * r : { reader.get(), tier_reader.get() }) {
+            if (r != nullptr) {
+                LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", r->bytes/1024.0/1024.0, r->ok ? "" : ", disabled after a failed read");
+            }
         }
         if (stats_tier.hits + stats_tier.misses > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu expert tensors uploaded from the host cache, %.2f MiB, %zu from the model files\n",
@@ -3590,6 +3947,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         auto input = std::make_unique<impl::input>(pimpl.get(), ig, in_graph);
         input->spare = impl::host_threads_spare(g.cparams, g.ubatch.n_tokens);
         g.res->add_input(std::move(input));
+    }
+    const bool on_host = ig >= 0 && pimpl->lookup_on_host(g, ig);
+    if (ig >= 0 && pimpl->groups[ig].host_lookup) {
+        g.res->add_input(std::make_unique<impl::host_lookup_input>(pimpl.get(), ig, on_host));
     }
 
     // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts,
@@ -3682,6 +4043,25 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         }
 
         return res;
+    }
+
+    if (on_host && selected_experts->ne[1] > 0) {
+        pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
+
+        ggml_backend_t backend = pimpl->backend(il);
+        ggml_tensor * lookup = pimpl->build_host_lookup(ctx0, pimpl->groups[ig], il, ids, selected_experts->ne[1]);
+        ggml_backend_sched_set_tensor_backend(g.sched, lookup, backend);
+        g.cb(lookup, "ffn_moe_slots", il);
+        for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
+            if (w != nullptr) {
+                lookup = pimpl->build_host_fill(ctx0, pimpl->find_binding(w, il)->ip, pimpl->get_experts(w, il), lookup);
+                ggml_backend_sched_set_tensor_backend(g.sched, lookup, backend);
+            }
+        }
+        // add the copies now, so that the matmuls of the experts follow each other in the graph as they do with a slot map
+        ggml_build_forward_expand(g.gf, lookup);
+
+        return { il, ggml_view_2d(ctx0, lookup, selected_experts->ne[0], selected_experts->ne[1], selected_experts->ne[0]*sizeof(int32_t), 0) };
     }
 
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
@@ -3902,6 +4282,7 @@ llama_test_moe_cache_host_info llama_moe_cache::host_info() const {
     res.fallback      = pimpl->stats_host.fallback_experts;
     res.large_hits    = pimpl->stats_tier.hits;
     res.large_misses  = pimpl->stats_tier.misses;
+    res.n_graph_lookups = pimpl->hl.n_lookups;
     return res;
 }
 

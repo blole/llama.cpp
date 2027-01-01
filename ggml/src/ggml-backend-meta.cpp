@@ -165,6 +165,9 @@ static ggml_backend_buffer_type_t ggml_backend_meta_device_get_host_buffer_type(
 // false for a ggml_internal_cache_fill of rows with a split that the devices cannot copy by slices
 static bool ggml_backend_meta_supports_cache_fill(const ggml_tensor * op);
 
+// true if device j leaves out op, a ggml_internal_cache_fill or ggml_internal_host_lookup, because it has no part of the rows
+static bool ggml_backend_meta_skips_cache_op(const ggml_tensor * op, size_t j);
+
 static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     if (ggml_flash_attn_ext_has_bias(op)) {
         return false;
@@ -176,8 +179,12 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
 
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
-    return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),
-        [op](ggml_backend_dev_t simple_dev) { return ggml_backend_dev_supports_op(simple_dev, op); });
+    for (size_t j = 0; j < meta_dev_ctx->simple_devs.size(); j++) {
+        if (!ggml_backend_dev_supports_op(meta_dev_ctx->simple_devs[j], op) && !ggml_backend_meta_skips_cache_op(op, j)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -593,6 +600,12 @@ static struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct 
 static bool ggml_backend_meta_is_cache_fill(const struct ggml_tensor * tensor) {
     const char * id = ggml_internal_op_id(tensor);
     return id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0;
+}
+
+// ggml_internal_host_lookup takes the rows that it is for as src[1], and gives the same list on every device that has a part of them
+static bool ggml_backend_meta_is_host_lookup(const struct ggml_tensor * tensor) {
+    const char * id = ggml_internal_op_id(tensor);
+    return id != nullptr && strcmp(id, "ggml_internal_host_lookup") == 0;
 }
 
 // the scheduler copies host weights to compute buffers as "<backend>#<weight>#<copy>"
@@ -1106,7 +1119,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
         }
 
-        if (ggml_backend_meta_is_cache_fill(tensor)) {
+        if (ggml_backend_meta_is_cache_fill(tensor) || ggml_backend_meta_is_host_lookup(tensor)) {
             // the result is the list of the copies in place, the same on every device
             return ggml_backend_meta_get_split_state(stc, tensor->src[0], assume_sync);
         }
@@ -1509,13 +1522,31 @@ static void * ggml_backend_meta_buffer_get_base(ggml_backend_buffer_t buffer) {
     return (void *) 0x1000000000000000; // FIXME
 }
 
+static bool ggml_backend_meta_skips_cache_op(const ggml_tensor * op, size_t j) {
+    if ((!ggml_backend_meta_is_cache_fill(op) && !ggml_backend_meta_is_host_lookup(op)) || !ggml_backend_buffer_is_meta(op->src[1]->buffer)) {
+        return false;
+    }
+    const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(op->src[1]->buffer);
+    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(op->src[1], /*assume_sync =*/ true);
+    if (split_state.axis < 0 || split_state.axis >= GGML_MAX_DIMS) {
+        return split_state.axis == GGML_BACKEND_SPLIT_AXIS_NONE && split_state.ne[j] == 0;
+    }
+    for (size_t s = 0; s < split_state.n_segments; s++) {
+        if (split_state.ne[s*n_bufs + j] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // true if each device can copy its slice of the rows of a ggml_internal_cache_fill
 static bool ggml_backend_meta_can_slice_cache_fill(const ggml_backend_meta_split_state & split_state) {
     if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED || split_state.axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
         return true;
     }
-    return (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_1) &&
-        split_state.n_segments == 1 && split_state.nr[0] == 1;
+    // the parts of a repeated segment are like lines: e.g. fused gate and up projections, of which a device has a slice of both
+    return split_state.n_segments == 1 &&
+        ((split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 && split_state.nr[0] == 1) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_1);
 }
 
 // point a ggml_internal_cache_fill of device j to its slice of the host memory, rows is the tensor of all the devices
@@ -1531,13 +1562,18 @@ static void ggml_backend_meta_slice_cache_fill(
     }
     int64_t addr;
     memcpy(&addr, &fill->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(addr));
-    if (addr != 0) {
+    if (addr != 0 || fill->op_params[GGML_INTERNAL_OP_PARAMS + 5] != 0) {
         addr += split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 ? ggml_row_size(rows->type, ne_before) : ne_before*rows->nb[1];
         memcpy(&fill->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
     }
     GGML_ASSERT(rows->nb[2] <= INT32_MAX);
     fill->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) rows->nb[2];
     fill->op_params[GGML_INTERNAL_OP_PARAMS + 4] = split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 ? (int32_t) rows->nb[1] : 0;
+    fill->op_params[GGML_INTERNAL_OP_PARAMS + 6] = 0;
+    if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_1 && split_state.nr[0] > 1) {
+        fill->op_params[GGML_INTERNAL_OP_PARAMS + 4] = (int32_t) (rows->nb[2]/split_state.nr[0]);
+        fill->op_params[GGML_INTERNAL_OP_PARAMS + 6] = (int32_t) split_state.nr[0];
+    }
 }
 
 static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_meta_simple_tensor_container & stc, ggml_tensor * tensor) {
@@ -1689,6 +1725,18 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
             }
             if (ne_sum == 0) {
                 simple_tensors[j]->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+            }
+        }
+    }
+
+    // the other devices may not know these ops, e.g. those of an RPC server, which could not read the id either
+    if (ggml_backend_meta_is_cache_fill(tensor) || ggml_backend_meta_is_host_lookup(tensor)) {
+        for (size_t j = 0; j < n_simple_bufs; j++) {
+            if (ggml_backend_meta_skips_cache_op(tensor, j)) {
+                ggml_tensor * t_ij = simple_tensors[j];
+                t_ij->op = GGML_OP_NONE;
+                memset(t_ij->op_params, 0, sizeof(t_ij->op_params));
+                std::fill(std::begin(t_ij->src), std::end(t_ij->src), nullptr);
             }
         }
     }

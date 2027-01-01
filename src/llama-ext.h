@@ -189,13 +189,14 @@ struct llama_test_moe_cache_borrow_info {
 LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
 
 struct llama_test_moe_cache_host_info {
-    int64_t n_slots;       // slots of the host tier, 0 if none
-    size_t  device_misses; // experts uploaded by the lookups on the host
-    size_t  hits;          // of those, served by the host tier
-    size_t  misses;        // of those, read into the host tier
-    size_t  fallback;      // of those, read without the host tier
-    size_t  large_hits;    // expert tensors that large batches uploaded from the host tier
-    size_t  large_misses;  // and from the model files
+    int64_t n_slots;         // slots of the host tier, 0 if none
+    size_t  device_misses;   // experts uploaded by the lookups on the host
+    size_t  hits;            // of those, served by the host tier
+    size_t  misses;          // of those, read into the host tier
+    size_t  fallback;        // of those, read without the host tier
+    size_t  large_hits;      // expert tensors that large batches uploaded from the host tier
+    size_t  large_misses;    // and from the model files
+    size_t  n_graph_lookups; // layers whose experts the host looked up within a graph
 };
 
 LLAMA_API llama_test_moe_cache_host_info llama_test_get_moe_cache_host_info(const struct llama_context * ctx);
