@@ -822,6 +822,8 @@ struct llama_rope_params {
     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
 };
 
+class llama_moe_resident;
+
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
@@ -837,6 +839,9 @@ struct llama_model {
     llama_hadamard hdmd;
 
     llama_weight_scales w_scales;
+
+    // whole experts that some of the GPUs of a tensor split keep, can be nullptr
+    std::unique_ptr<llama_moe_resident> moe_resident;
 
     // see llama_model_set_attn_rot
     bool attn_rot = true;

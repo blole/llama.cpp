@@ -2959,6 +2959,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_SPLIT"));
     add_opt(common_arg(
+        {"--moe-resident-mib"}, "N0,N1,N2,...",
+        "with --split-mode tensor: MiB of the MoE experts kept in the CPU that each GPU keeps for good, 0 for the GPUs that compute the others. for GPUs behind a slow link, such as a network: no expert is copied to them (default: none)",
+        [](common_params & params, const std::string & value) {
+            const auto sizes = string_split<int64_t>(value, ',');
+            if (sizes.size() > llama_max_devices()) {
+                throw std::invalid_argument(string_format("got %zu sizes, but system only has %zu devices", sizes.size(), llama_max_devices()));
+            }
+            for (size_t i = 0; i < llama_max_devices(); ++i) {
+                const int64_t size = i < sizes.size() ? sizes[i] : 0;
+                if (size < 0 || (uint64_t) size > SIZE_MAX/1024/1024) {
+                    throw std::invalid_argument("invalid value");
+                }
+                params.moe_resident_size[i] = (size_t) size*1024*1024;
+            }
+        }
+    ).set_env("LLAMA_ARG_MOE_RESIDENT_MIB"));
+    add_opt(common_arg(
+        {"--moe-resident-trace"}, "FILE",
+        "with --moe-resident-mib: the GPUs keep the experts that this trace uses most, written by an earlier run with --moe-cache-mib and the variable LLAMA_MOE_CACHE_TRACE=FILE (default: the same number of each layer)",
+        [](common_params & params, const std::string & value) {
+            params.moe_resident_trace = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_RESIDENT_TRACE"));
+    add_opt(common_arg(
         {"--moe-cache-cpu-share"}, "F",
         string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
         [](common_params & params, const std::string & value) {

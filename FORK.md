@@ -15,6 +15,7 @@ Its history is never rewritten.
 | Split mode tensor: a graph of several splits, as with experts in host memory, is built and sent to RPC servers only once | [85](https://github.com/blole/llama.cpp/pull/85) | not offered | always on |
 | A CPU thread per card to launch its work in split mode tensor | [38](https://github.com/blole/llama.cpp/pull/38) | not offered | `GGML_META_SUBMIT_THREADS=1`; local cards only |
 | Missing experts on the CPU beside the cards in split mode tensor | [30](https://github.com/blole/llama.cpp/pull/30) | not offered | `--moe-cache-cpu-share`, `--split-mode tensor` |
+| Cards behind a network keep whole experts in split mode tensor, so none is copied to them | [86](https://github.com/blole/llama.cpp/pull/86) | not offered | `--moe-resident-mib`, `--moe-resident-trace` |
 | OpenTelemetry traces in llama-server | [4](https://github.com/blole/llama.cpp/pull/4) | not offered | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` |
 | Buffer type in the RPC `supports_op` cache key | [5](https://github.com/blole/llama.cpp/pull/5) | ours, open: [35679](https://github.com/ggml-org/llama.cpp/pull/35679) | always on |
 | RPC: subgraph boundaries, lockstep cache, protocol v13 | [6](https://github.com/blole/llama.cpp/pull/6) | [35331](https://github.com/ggml-org/llama.cpp/pull/35331) at 4e365a481 | always on; both ends must be the same build |

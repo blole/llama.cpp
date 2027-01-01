@@ -286,6 +286,7 @@ static bool host_experts_test(const llm_arch arch) {
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_OPENAI_MOE: // has expert biases
+        case LLM_ARCH_DEEPSEEK41:
             return true;
         default:
             return false;
@@ -983,7 +984,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     // ms.add_kv(LLM_KV_DENSE_3_FEAT_IN,      n_embd);
 
     if (moe) {
-        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, n_ff);
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, arch == LLM_ARCH_DEEPSEEK41 ? uint32_t(48) : n_ff); // 288 KiB experts, see host_experts_scale
         ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff / 2);  // distinct from n_ff so a saver key-clobber surfaces on reload
         // a latent width distinct from n_ff_exp catches a transposed routed_down / routed_up
         ms.add_kv(LLM_KV_EXPERT_LATENT_LENGTH,       arch == LLM_ARCH_HY_V4_FLASH ? uint32_t(64) : n_ff);
@@ -1128,7 +1129,8 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false, bool no_host = false) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false, bool no_host = false,
+        const size_t moe_resident_size = 0, const char * moe_resident_trace = nullptr) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
@@ -1138,6 +1140,13 @@ static llama_model_ptr get_model(
     model_params.split_mode = split_mode;
     model_params.tensor_buft_overrides = tensor_buft_overrides;
     model_params.no_host = no_host;
+    // all devices but the first one keep experts
+    std::vector<size_t> resident_sizes(llama_max_devices(), 0);
+    if (moe_resident_size > 0) {
+        std::fill(resident_sizes.begin() + 1, resident_sizes.begin() + devs.size(), moe_resident_size);
+        model_params.moe_resident_size  = resident_sizes.data();
+        model_params.moe_resident_trace = moe_resident_trace;
+    }
 
     tensor_data_params tensor_params = { seed, stdev, pos_invariant };
     llama_model_ptr model(gguf_ctx != nullptr ?
@@ -1154,9 +1163,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
         const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f,
-        const size_t moe_cache_host_size = 0) {
+        const size_t moe_cache_host_size = 0, const size_t moe_resident_size = 0, const char * moe_resident_trace = nullptr) {
     // a host tier is not used for experts in pinned memory, where a model that is not mapped has its host experts
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, moe_cache_host_size > 0);
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, moe_cache_host_size > 0, moe_resident_size, moe_resident_trace);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -1672,6 +1681,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         size_t                          moe_cache_size;
         float                           moe_cache_cpu_share;
         size_t                          moe_cache_host_size;
+        size_t                          moe_resident_size = 0;
 
         device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, const llama_model_tensor_buft_override * experts = nullptr, size_t moe_cache_size = 0,
                 float moe_cache_cpu_share = 0.0f, size_t moe_cache_host_size = 0)
@@ -1752,6 +1762,15 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                     dev_configs.emplace_back(devices_meta, "MoE cache, tensor split, CPU share", LLAMA_SPLIT_MODE_TENSOR, host_experts_overrides, 2304*1024, 0.5f);
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+#ifndef _WIN32
+                    // the first GPU computes the experts that no other one keeps: these have 2 slots, for a part of the experts that are used
+                    dev_configs.emplace_back(devices_meta, "Resident experts", LLAMA_SPLIT_MODE_TENSOR, host_experts_overrides);
+                    dev_configs.back().moe_resident_size = 900*1024;
+                    max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                    dev_configs.emplace_back(devices_meta, "Resident experts, MoE cache", LLAMA_SPLIT_MODE_TENSOR, host_experts_overrides, 1536*1024);
+                    dev_configs.back().moe_resident_size = 900*1024;
+                    max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+#endif
                 }
             }
         }
@@ -1808,6 +1827,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             }
             std::pair<llama_model_ptr, llama_context_ptr> model_and_ctx_cpu;
             std::vector<float> logits_cpu;
+            std::string trace_path; // the experts that the model uses
             for (device_config & dc : dev_configs) {
                 if (dc.experts && (!moe || !host_experts_test(arch))) {
                     continue;
@@ -1816,8 +1836,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 // the cache must hold the experts of every small ubatch
                 size_t moe_cache_size = dc.moe_cache_size*host_experts_scale(arch);
                 const size_t moe_cache_host_size = dc.moe_cache_host_size*host_experts_scale(arch);
+                const size_t moe_resident_size   = dc.moe_resident_size*host_experts_scale(arch);
                 if (dc.experts && arch == LLM_ARCH_OPENAI_MOE && dc.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
-                    if (dc.moe_cache_size == 0) {
+                    if (dc.moe_cache_size == 0 || moe_resident_size > 0) { // experts with biases do not stay on a GPU
                         continue;
                     }
                     moe_cache_size *= 256;
@@ -1851,7 +1872,18 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
-                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, moe_cache_size, dc.moe_cache_cpu_share, moe_cache_host_size);
+#ifndef _WIN32
+                        if (moe_resident_size > 0 && trace_path.empty()) {
+                            // the GPUs keep the experts that this run uses most
+                            trace_path = get_tmp_gguf_path() + ".trace";
+                            setenv("LLAMA_MOE_CACHE_TRACE", trace_path.c_str(), 1);
+                            auto traced = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {dc.devs[0]}, LLAMA_SPLIT_MODE_LAYER, encode, overrides, 1536*1024*host_experts_scale(arch));
+                            unsetenv("LLAMA_MOE_CACHE_TRACE");
+                            get_logits(traced.first.get(), traced.second.get(), tokens, encode);
+                        }
+#endif
+                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, moe_cache_size, dc.moe_cache_cpu_share, moe_cache_host_size,
+                            moe_resident_size, trace_path.c_str());
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
@@ -1870,6 +1902,12 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 status_nmse = "\033[1;31mFAIL\033[0m";
                                 snprintf(nmse_str, sizeof(nmse_str), "(tier)");
                             }
+                        }
+
+                        if (moe_resident_size > 0 && llama_test_get_moe_resident_count(model_and_ctx_dev.first.get()) == 0) {
+                            test_ok = false;
+                            status_nmse = "\033[1;31mFAIL\033[0m";
+                            snprintf(nmse_str, sizeof(nmse_str), "(none)");
                         }
 
                         // chunked decode matches a single batch only with causal attention over a memory
@@ -1987,6 +2025,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
                 // log the results for this test case
                 LOG(template_row_res.c_str(), status_nmse.c_str(), nmse_str, status_roundtrip.c_str(), status_mixed.c_str(), mixed_str);
+            }
+            if (!trace_path.empty()) {
+                std::filesystem::remove(trace_path);
             }
         }
     }

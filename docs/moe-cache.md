@@ -20,6 +20,24 @@ The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU compute
 
 With `--split-mode tensor`, the GPUs share one cache and each holds its slice of every cached expert, split like the weights of the model. A miss uploads to each GPU only its slice, and so do the large batches. `--moe-cache-mib` is the total for all the GPUs. In this mode the cache does not use the compute buffers, mmap'd experts are not read with direct I/O, the CPU share uses the lookup on the host, and `--moe-cache-fit` is not supported. Expert biases (gpt-oss) stay on the GPUs, and the cache then needs `min(32*n_expert_used, n_expert)` slots in each group of layers, or the context creation fails.
 
+## GPUs behind a slow link
+
+With `--split-mode tensor`, a GPU of an RPC server gets its slice of every missing expert over the network, which takes longer than computing it. `--moe-resident-mib N0,N1,...` lets such GPUs keep whole experts instead, each expert on one of them, for as long as the model is loaded. They have no part of the other experts, so none is ever copied to them. The GPUs with 0 share the other experts as above, and the cache (`--moe-cache-mib`) then only holds experts that no GPU keeps. The results are added up by the sum over the GPUs that ends a MoE layer anyway.
+
+```bash
+# the first two GPUs are local, the other two are on a server: each keeps 5 GiB of experts
+build/bin/llama-server -m model.gguf --rpc host:50052 --split-mode tensor -cmoe --moe-cache-mib 4096 --moe-resident-mib 0,0,5120,5120
+```
+
+| Argument | |
+|---|---|
+| `--moe-resident-mib N0,N1,...` | MiB of experts that each GPU keeps, 0 for the GPUs that compute the others, at least one. Every GPU that keeps experts gets the same number, for the smallest size that is not 0 |
+| `--moe-resident-trace FILE` | keep the experts that this trace uses most, and spread those of each layer evenly over the GPUs (default: the same number of each layer) |
+
+An earlier run with `--moe-cache-mib` and the variable `LLAMA_MOE_CACHE_TRACE=FILE` writes the trace. It should have text like that of later use, as other experts are used for other text. The log tells what share of the experts in the trace is kept.
+
+This is only for experts in host memory (`-cmoe`, `-ncmoe`, `-ot`), without biases or scales of their own, and not with LoRA adapters. The cache is then looked up by the host.
+
 ## Models larger than the RAM
 
 When the model does not fit in RAM, the experts that are not in the page cache are read from the disk when they are uploaded. Through mmap, these reads are page faults: the upload takes them one at a time, far below the speed of the disk, and faults from more threads wait on the page cache lock of the model file.

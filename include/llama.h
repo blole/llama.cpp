@@ -348,6 +348,13 @@ extern "C" {
         // proportion of the model (layers or rows) to offload to each GPU, size: llama_max_devices()
         const float * tensor_split;
 
+        // with LLAMA_SPLIT_MODE_TENSOR: bytes of experts from host memory that each GPU keeps for good, whole, size: llama_max_devices(), NULL = none
+        // the GPUs with 0 compute the other experts, each GPU with more than 0 gets the smallest of these sizes [EXPERIMENTAL]
+        const size_t * moe_resident_size;
+
+        // a trace written with LLAMA_MOE_CACHE_TRACE, the GPUs keep the experts that it selects most, NULL = the same number of each layer [EXPERIMENTAL]
+        const char * moe_resident_trace;
+
         // Called with a progress value between 0.0 and 1.0. Pass NULL to disable.
         // If the provided progress_callback returns true, model loading continues.
         // If it returns false, model loading is immediately aborted.

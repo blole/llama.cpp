@@ -1148,6 +1148,13 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
+// where the matmuls of a MoE layer read the experts
+enum llm_graph_moe_source {
+    LLM_GRAPH_MOE_SOURCE_WEIGHT,   // the weights of the model
+    LLM_GRAPH_MOE_SOURCE_CACHE,    // see llama_moe_cache
+    LLM_GRAPH_MOE_SOURCE_RESIDENT, // see llama_moe_resident
+};
+
 struct llm_graph_context {
     const llama_model & model;
 
@@ -1261,13 +1268,13 @@ struct llm_graph_context {
               ggml_tensor * cur) const;
 
     // do mat_mul_id, while optionally apply lora and the weight scale
-    // if slots is set, the experts are selected by slots instead of ids, from the MoE cache of layer il if cached (see llama_moe_cache::build_lookup)
+    // if slots is set, the experts are selected by slots instead of ids, from source, the layer il of it (see llama_moe_cache::build_lookup)
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
               ggml_tensor * ids,
               ggml_tensor * slots  = nullptr,
-                     bool   cached = true,
+     llm_graph_moe_source   source = LLM_GRAPH_MOE_SOURCE_WEIGHT,
                       int   il     = -1) const;
 
     // set the precisions of a MUL_MAT_ID with the experts w

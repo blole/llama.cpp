@@ -114,6 +114,10 @@ extern "C" {
     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
     GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
 
+    // the part of a tensor in a meta buffer that device index has
+    // the devices that have a tensor with split axis NONE can have different data, which is set with this
+    GGML_API struct ggml_tensor * ggml_backend_meta_get_simple_tensor(const struct ggml_tensor * tensor, size_t index);
+
     // Leapfrog: run two graphs at once, computing a part of one while the reduced results of the other travel between
     // the devices. The graphs need compute buffers of their own, and what the first one writes to shared memory (e.g.
     // the KV cache) is there when the second one reads it.

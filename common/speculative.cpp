@@ -3497,6 +3497,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     // the MoE cache is only used by the target context
     result.moe_cache_size      = 0;
+    std::fill(std::begin(result.moe_resident_size), std::end(result.moe_resident_size), 0);
     result.moe_cache_host_size = 0;
     result.moe_cache_fit       = false;
 

@@ -2372,6 +2372,10 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.load_mode       = params.load_mode;
     mparams.lazy_mode = params.lazy_mode;
     mparams.tensor_split    = params.tensor_split;
+    if (std::any_of(params.moe_resident_size, params.moe_resident_size + llama_max_devices(), [](size_t s) { return s > 0; })) {
+        mparams.moe_resident_size  = params.moe_resident_size;
+        mparams.moe_resident_trace = params.moe_resident_trace.empty() ? nullptr : params.moe_resident_trace.c_str();
+    }
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;

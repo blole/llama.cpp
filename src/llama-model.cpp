@@ -7,6 +7,7 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-moe-resident.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -451,6 +452,14 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata) {
     const llama_meta_device_get_split_state_userdata * ud = (const llama_meta_device_get_split_state_userdata *) userdata;
+    if (llama_moe_resident::is_bank(tensor)) {
+        // whole experts on each device that keeps some
+        ggml_backend_meta_split_state res = {GGML_BACKEND_SPLIT_AXIS_NONE, {0}, {1}, 1};
+        for (size_t j = 0; j < ud->n_devices; j++) {
+            res.ne[j] = ud->model->moe_resident->has_device(j) ? 1 : 0;
+        }
+        return res;
+    }
     const llama_hparams & hparams = ud->model->hparams;
     const std::string tensor_name = tensor->name;
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
@@ -1194,6 +1203,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         const float * tensor_split = ud->model->tensor_split();
         std::vector<float> tensor_split_scan;
         tensor_split_scan.reserve(ud->n_devices);
+        // the devices that keep whole experts have no part of the other experts of the layer
+        const llama_moe_resident * resident = ud->model->moe_resident.get();
+        std::vector<float> tensor_split_rest;
+        if (resident != nullptr && resident->get_layer(tc.il) != nullptr &&
+                tensor_name.find("ffn_") != std::string::npos && tensor_name.find("_exps.weight") != std::string::npos) {
+            const bool even = tensor_split == nullptr || std::all_of(tensor_split, tensor_split + ud->n_devices, [](float x) { return x == 0.0f; });
+            for (size_t j = 0; j < ud->n_devices; j++) {
+                tensor_split_rest.push_back(resident->has_device(j) ? 0.0f : even ? 1.0f : tensor_split[j]);
+            }
+            tensor_split = tensor_split_rest.data();
+        }
         for (size_t j = 0; j < ud->n_devices; j++) {
             tensor_split_scan.push_back(tensor_split == nullptr ? 0.0f : tensor_split[(j + tc.rotation) % ud->n_devices]);
             if (j > 0) {
@@ -1210,8 +1230,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             size_t j = 0;
             for (; j < ud->n_devices - 1; j++) {
                 int64_t high = tensor_split_scan.back() == 0.0f ?
-                    ne_s * (j+1)/ud->n_devices : ne_s * tensor_split_scan[j]/tensor_split_scan.back();
-                if (high % g_s != 0) {
+                    ne_s * (j+1)/ud->n_devices :
+                    tensor_split_scan[j] == tensor_split_scan.back() ? ne_s : // only devices without a part follow, do not round
+                    ne_s * tensor_split_scan[j]/tensor_split_scan.back();
+                if (high % g_s != 0 && high != ne_s) {
                     high -= high % g_s;
                 }
                 split_state.ne[is*ud->n_devices + (j + tc.rotation) % ud->n_devices] = high - low;
@@ -2342,6 +2364,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    if (params.moe_resident_size != nullptr) {
+        // from here on the experts of its layers are split differently, they are all in host memory
+        moe_resident = llama_moe_resident::create(*this, params.moe_resident_size, params.moe_resident_trace);
+        if (moe_resident) {
+            moe_resident->load(*this);
+        }
+    }
+
     return true;
 }
 
@@ -2819,6 +2849,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
                 ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
             }
         }
+    }
+    if (moe_resident) {
+        ret[ggml_backend_buffer_get_type(moe_resident->get_buffer())] += moe_resident->size();
     }
     return ret;
 }
@@ -3424,6 +3457,8 @@ llama_model_params llama_model_default_params() {
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,
+        /*.moe_resident_size           =*/ nullptr,
+        /*.moe_resident_trace          =*/ nullptr,
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
@@ -4140,4 +4175,8 @@ std::vector<ggml_tensor *> llama_quant_get_tensors(const llama_model * model, co
     }
 
     return res;
+}
+
+size_t llama_test_get_moe_resident_count(const struct llama_model * model) {
+    return model->moe_resident ? model->moe_resident->n_experts() : 0;
 }
