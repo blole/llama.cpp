@@ -1428,6 +1428,47 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         return split_state;
     };
 
+    // After the cache was cleared, the states of all the nodes before this one can be missing. With thousands of nodes
+    // the recursion through the sources would overflow the stack, so the missing ones are calculated from the first on.
+    auto is_cached = [](const ggml_tensor * t, bool sync) {
+        const auto & cache = ((const ggml_backend_meta_buffer_context *) t->buffer->context)->split_state_cache;
+        const auto it = cache.find(std::make_pair(t, sync));
+        return it != cache.end() && memcmp(it->second.second, (const char *) t, sizeof(it->second.second)) == 0;
+    };
+    if (!is_cached(tensor, assume_sync)) {
+        std::vector<const ggml_tensor *> todo;
+        // the tensors that calculate_split_state() asks for
+        auto push_missing = [&](const ggml_tensor * t) {
+            const size_t n_before = todo.size();
+            auto push = [&](const ggml_tensor * src) {
+                if (src != nullptr && src != t && !is_cached(src, true)) {
+                    todo.push_back(src);
+                }
+            };
+            if (ggml_nelements(t) == 0 || (ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && t->view_src == nullptr)) {
+                return false;
+            }
+            if (t->op == GGML_OP_NONE) {
+                push(t->view_src);
+            } else if (ggml_backend_meta_is_cache_fill(t) || ggml_backend_meta_is_host_lookup(t)) {
+                push(t->src[0]);
+            } else {
+                for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+                    push(t->src[i]);
+                }
+            }
+            return todo.size() > n_before;
+        };
+        push_missing(tensor);
+        while (!todo.empty()) {
+            const ggml_tensor * t = todo.back();
+            if (is_cached(t, true) || !push_missing(t)) {
+                todo.pop_back();
+                ggml_backend_meta_get_split_state(stc, t, /*assume_sync =*/ true);
+            }
+        }
+    }
+
     const std::pair key = std::make_pair(tensor, assume_sync);
     auto it = buf_ctx->split_state_cache.find(key);
     if (it != buf_ctx->split_state_cache.end() && memcmp(it->second.second, (const char *) tensor, sizeof(it->second.second)) != 0) {

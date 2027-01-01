@@ -14,6 +14,7 @@ Its history is never rewritten.
 | MoE cache in split mode tensor | [2](https://github.com/blole/llama.cpp/pull/2) | ideas from [33479](https://github.com/ggml-org/llama.cpp/pull/33479) | `--moe-cache-mib`, `--split-mode tensor` |
 | Split mode tensor: a graph of several splits, as with experts in host memory, is built and sent to RPC servers only once | [85](https://github.com/blole/llama.cpp/pull/85) | not offered | always on |
 | A CPU thread per card to launch its work in split mode tensor | [38](https://github.com/blole/llama.cpp/pull/38) | not offered | `GGML_META_SUBMIT_THREADS=1`; local cards only |
+| Split mode tensor: no stack overflow on graphs of thousands of nodes | [94](https://github.com/blole/llama.cpp/pull/94) | not offered | always on |
 | Missing experts on the CPU beside the cards in split mode tensor | [30](https://github.com/blole/llama.cpp/pull/30) | not offered | `--moe-cache-cpu-share`, `--split-mode tensor` |
 | Cards behind a network keep whole experts in split mode tensor, so none is copied to them | [86](https://github.com/blole/llama.cpp/pull/86) | not offered | `--moe-resident-mib`, `--moe-resident-trace` |
 | Split mode tensor: the host looks up the MoE cache while the cards run, when it reads experts from the disk or some cards keep whole ones | [88](https://github.com/blole/llama.cpp/pull/88) | not offered | `--moe-cache-host-mib` with `--split-mode tensor` and a physical batch of up to 8 (`-ub 8`); NVIDIA cards, off with `LLAMA_MOE_CACHE_IN_GRAPH=0` |
