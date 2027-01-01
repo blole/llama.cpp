@@ -519,6 +519,8 @@ struct ggml_backend_meta_buffer_context {
     ggml_backend_meta_simple_tensor_container stc_compute[2];
     int stc_compute_index      = 0;
     int stc_compute_index_next = 0;
+    // Changes when the tensors of the current "compute" container are no longer the current ones, also when the buffer is freed.
+    std::shared_ptr<uint64_t> stc_epoch = std::make_shared<uint64_t>(0);
     std::vector<ggml_backend_buffer_ptr> bufs;
 
     // FIXME
@@ -541,6 +543,10 @@ struct ggml_backend_meta_buffer_context {
         }
         const char * GGML_META_DEBUG = getenv("GGML_META_DEBUG");
         debug = GGML_META_DEBUG ? atoi(GGML_META_DEBUG) : 0;
+    }
+
+    ~ggml_backend_meta_buffer_context() {
+        ++*stc_epoch;
     }
 
     ggml_backend_meta_simple_tensor_container & get_simple_tensor_container(const ggml_tensor * tensor) {
@@ -1714,7 +1720,10 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
 static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
-    buf_ctx->stc_compute_index = buf_ctx->stc_compute_index_next;
+    if (buf_ctx->stc_compute_index != buf_ctx->stc_compute_index_next) {
+        buf_ctx->stc_compute_index = buf_ctx->stc_compute_index_next;
+        ++*buf_ctx->stc_epoch;
+    }
     return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->get_simple_tensor_container(tensor), tensor);
 }
 
@@ -2335,7 +2344,11 @@ struct ggml_backend_meta_context {
             bufs.resize(n_reduce_steps);
         }
     };
-    // The first graph of a leapfrog pair, what the members of the same names are for the graph that was built last.
+    // The value of ggml_backend_meta_buffer_context::stc_epoch for the buffers of a graph when it was built.
+    using buffer_epochs = std::vector<std::pair<std::shared_ptr<uint64_t>, uint64_t>>;
+
+    // What the members of the same names are for the graph that was built last, for another graph:
+    // the first one of a leapfrog pair, or another split of the scheduler's graph.
     struct held_plan {
         std::vector<std::vector<cgraph_config>> cgraphs; // [n_backends]
         std::vector<std::vector<ggml_tensor *>> nodes;   // [n_backends]
@@ -2347,6 +2360,7 @@ struct ggml_backend_meta_context {
         size_t                                  max_subgraphs = 0;
         size_t                                  n_subgraphs   = 0;
         uint64_t                                uid           = 0;
+        buffer_epochs                           epochs;
     };
     // The subgraphs that use a tensor which both graphs can see, e.g. of the KV cache.
     struct tensor_use {
@@ -2366,6 +2380,11 @@ struct ggml_backend_meta_context {
     leapfrog_phase leapfrog     = LEAPFROG_OFF;
     int            leapfrog_lag = -2; // what the last pair did, only for the log
     held_plan      held;
+
+    // With several splits per graph, e.g. for the experts in host memory, each of them keeps its subgraphs while the graph is reused.
+    // Otherwise they would be built, and sent to the devices behind a network, again and again.
+    std::vector<std::unique_ptr<held_plan>> split_plans;
+
     tensor_uses    held_uses;
     std::string                       name;
     std::vector<backend_config>       backend_configs;
@@ -2379,6 +2398,7 @@ struct ggml_backend_meta_context {
     size_t                      max_subgraphs = 0;
     size_t                      n_subgraphs   = 0;
     uint64_t                    uid           = 0;
+    buffer_epochs               epochs;
 
     std::vector<size_t> start_order;
 
@@ -2389,7 +2409,7 @@ struct ggml_backend_meta_context {
     ggml_backend_comm_allreduce_tensor_begin_t comm_allreduce_begin = nullptr;
     ggml_backend_comm_allreduce_tensor_wait_t  comm_allreduce_wait  = nullptr;
 
-    void swap_held() {
+    void swap_plan(held_plan & held) {
         held.cgraphs.resize(backend_configs.size());
         held.nodes.resize(backend_configs.size());
         for (size_t j = 0; j < backend_configs.size(); j++) {
@@ -2404,6 +2424,48 @@ struct ggml_backend_meta_context {
         std::swap(held.max_subgraphs, max_subgraphs);
         std::swap(held.n_subgraphs,   n_subgraphs);
         std::swap(held.uid,           uid);
+        std::swap(held.epochs,        epochs);
+    }
+
+    void swap_held() {
+        swap_plan(held);
+    }
+
+    static bool is_current(const buffer_epochs & epochs) {
+        for (const auto & [epoch, value] : epochs) {
+            if (*epoch != value) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Before the graph uid_next: switch to its subgraphs if they are still there, and keep those of the last graph if they can be used again.
+    void select_split_plan(uint64_t uid_next) {
+        if (uid_next == 0 || uid_next == uid) {
+            return;
+        }
+        held_plan * unused = nullptr;
+        for (auto & plan : split_plans) {
+            if (!is_current(plan->epochs)) {
+                plan->uid = 0;
+            }
+            if (plan->uid == uid_next) {
+                swap_plan(*plan);
+                return;
+            }
+            if (plan->uid == 0) {
+                unused = plan.get();
+            }
+        }
+        if (uid == 0 || !is_current(epochs)) {
+            return;
+        }
+        if (unused == nullptr) {
+            split_plans.push_back(std::make_unique<held_plan>());
+            unused = split_plans.back().get();
+        }
+        swap_plan(*unused);
     }
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
@@ -2629,6 +2691,10 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
 
+    if (mode == GGML_BACKEND_META_BUILD_AND_SUBMIT) {
+        backend_ctx->select_split_plan(cgraph->uid);
+    }
+
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
     const bool needs_rebuild = mode == GGML_BACKEND_META_BUILD ||
         (mode == GGML_BACKEND_META_BUILD_AND_SUBMIT && (cgraph->uid == 0 || cgraph->uid != backend_ctx->uid));
@@ -2666,8 +2732,10 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(
                 }
             }
         }
+        backend_ctx->epochs.clear();
         for (ggml_backend_buffer_t buf : used_buffers) {
             ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;
+            backend_ctx->epochs.emplace_back(buf_ctx->stc_epoch, *buf_ctx->stc_epoch);
             buf_ctx->stc_compute_index_next = buf_ctx->stc_compute_index ^ 1;
             ggml_backend_meta_simple_tensor_container & stc = buf_ctx->stc_compute[buf_ctx->stc_compute_index_next];
             for (ggml_context_ptr & ctx : stc.ctxs) {

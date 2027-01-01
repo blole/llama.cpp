@@ -12,6 +12,7 @@ Its history is never rewritten.
 | Leapfrog: two pieces of a prompt at once in split mode tensor, the cards compute one while they exchange the results of the other | [70](https://github.com/blole/llama.cpp/pull/70), [75](https://github.com/blole/llama.cpp/pull/75) | not offered | `LLAMA_LEAPFROG=1`; NVIDIA cards, also with some behind one rpc-server |
 | Leapfrog: 8-bit sums for a card on a slow link, such as PCIe 2.0 x1 | [72](https://github.com/blole/llama.cpp/pull/72) | not offered | `GGML_CUDA_AR_SLOW_Q8=1` with `LLAMA_LEAPFROG=1`; slightly less exact |
 | MoE cache in split mode tensor | [2](https://github.com/blole/llama.cpp/pull/2) | ideas from [33479](https://github.com/ggml-org/llama.cpp/pull/33479) | `--moe-cache-mib`, `--split-mode tensor` |
+| Split mode tensor: a graph of several splits, as with experts in host memory, is built and sent to RPC servers only once | [85](https://github.com/blole/llama.cpp/pull/85) | not offered | always on |
 | A CPU thread per card to launch its work in split mode tensor | [38](https://github.com/blole/llama.cpp/pull/38) | not offered | `GGML_META_SUBMIT_THREADS=1`; local cards only |
 | Missing experts on the CPU beside the cards in split mode tensor | [30](https://github.com/blole/llama.cpp/pull/30) | not offered | `--moe-cache-cpu-share`, `--split-mode tensor` |
 | OpenTelemetry traces in llama-server | [4](https://github.com/blole/llama.cpp/pull/4) | not offered | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` |
