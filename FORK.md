@@ -15,6 +15,7 @@ Its history is never rewritten.
 | Split mode tensor: long prompts read the experts from the disk with direct I/O | [92](https://github.com/blole/llama.cpp/pull/92) | not offered | by itself when the experts don't fit in RAM; `LLAMA_MOE_CACHE_DIRECT_IO` |
 | Split mode tensor: a graph of several splits, as with experts in host memory, is built and sent to RPC servers only once | [85](https://github.com/blole/llama.cpp/pull/85) | not offered | always on |
 | A CPU thread per card to launch its work in split mode tensor | [38](https://github.com/blole/llama.cpp/pull/38) | not offered | `GGML_META_SUBMIT_THREADS=1`; local cards only |
+| Split mode tensor: no stack overflow on graphs of thousands of nodes | [94](https://github.com/blole/llama.cpp/pull/94) | not offered | always on |
 | Missing experts on the CPU beside the cards in split mode tensor | [30](https://github.com/blole/llama.cpp/pull/30) | not offered | `--moe-cache-cpu-share`, `--split-mode tensor` |
 | Cards behind a network keep whole experts in split mode tensor, so none is copied to them | [86](https://github.com/blole/llama.cpp/pull/86) | not offered | `--moe-resident-mib`, `--moe-resident-trace` |
 | Split mode tensor: the cards compute the experts of long prompts too when some are behind a network, and only those with a part of them get them | [93](https://github.com/blole/llama.cpp/pull/93) | not offered | always on |
