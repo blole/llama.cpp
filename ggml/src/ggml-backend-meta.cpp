@@ -4182,3 +4182,36 @@ bool ggml_backend_meta_copy_matrices_async(ggml_backend_t meta_backend, const gg
     }
     return true;
 }
+
+size_t ggml_backend_meta_matrix_parts(const ggml_tensor * tensor, ggml_backend_meta_matrix_part * parts) {
+    if (!ggml_backend_buffer_is_meta(tensor->buffer)) {
+        return 0;
+    }
+    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ true);
+    if (!ggml_backend_meta_can_slice_cache_fill(split_state)) {
+        return 0;
+    }
+    const bool whole = split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED || split_state.axis == GGML_BACKEND_SPLIT_AXIS_NONE;
+
+    size_t  n_parts   = 0;
+    int64_t ne_before = 0;
+    for (size_t j = 0; j < ggml_backend_meta_buffer_n_bufs(tensor->buffer); j++) {
+        const ggml_tensor * t = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+        const int64_t before = ne_before;
+        ne_before += whole ? 0 : split_state.ne[j];
+        if (ggml_nelements(t) == 0) {
+            continue;
+        }
+        if (whole) {
+            parts[n_parts++] = { j, t, 0, tensor->nb[2], 1, tensor->nb[2], tensor->nb[2] };
+            break;
+        }
+        if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0) {
+            parts[n_parts++] = { j, t, ggml_row_size(tensor->type, before), t->nb[1], (size_t) t->ne[1], t->nb[1], tensor->nb[1] };
+        } else {
+            const size_t nr = split_state.nr[0];
+            parts[n_parts++] = { j, t, before*tensor->nb[1], t->nb[2]/nr, nr, t->nb[2]/nr, tensor->nb[2]/nr };
+        }
+    }
+    return n_parts;
+}

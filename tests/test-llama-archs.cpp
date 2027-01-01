@@ -1682,6 +1682,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         float                           moe_cache_cpu_share;
         size_t                          moe_cache_host_size;
         size_t                          moe_resident_size = 0;
+        bool                            moe_cache_swap    = false; // LLAMA_MOE_CACHE_SWAP
 
         device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, const llama_model_tensor_buft_override * experts = nullptr, size_t moe_cache_size = 0,
                 float moe_cache_cpu_share = 0.0f, size_t moe_cache_host_size = 0)
@@ -1774,6 +1775,11 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                     dev_configs.emplace_back(devices_meta, "Resident experts, MoE cache, host tier", LLAMA_SPLIT_MODE_TENSOR, host_experts_overrides, 1536*1024, 0.0f, 1792*1024);
                     dev_configs.back().moe_resident_size = 900*1024;
+                    max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                    // the experts that leave the first GPU are copied back to the host tier
+                    dev_configs.emplace_back(devices_meta, "Resident experts, MoE cache, swaps", LLAMA_SPLIT_MODE_TENSOR, host_experts_overrides, 1536*1024, 0.0f, 1792*1024);
+                    dev_configs.back().moe_resident_size = 900*1024;
+                    dev_configs.back().moe_cache_swap = true;
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
 #endif
                 }
@@ -1887,8 +1893,18 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             get_logits(traced.first.get(), traced.second.get(), tokens, encode);
                         }
 #endif
+#ifndef _WIN32
+                        if (dc.moe_cache_swap) {
+                            setenv("LLAMA_MOE_CACHE_SWAP", "1", 1);
+                        }
+#endif
                         model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, moe_cache_size, dc.moe_cache_cpu_share, moe_cache_host_size,
                             moe_resident_size, trace_path.c_str());
+#ifndef _WIN32
+                        if (dc.moe_cache_swap) {
+                            unsetenv("LLAMA_MOE_CACHE_SWAP");
+                        }
+#endif
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
@@ -1915,6 +1931,12 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             test_ok = false;
                             status_nmse = "\033[1;31mFAIL\033[0m";
                             snprintf(nmse_str, sizeof(nmse_str), "(split)");
+                        }
+                        if (dc.moe_cache_swap && ggml_backend_dev_host_buffer_type(dc.devs[0]) != nullptr &&
+                                llama_test_get_moe_cache_host_info(model_and_ctx_dev.second.get()).n_swapped == 0) {
+                            test_ok = false;
+                            status_nmse = "\033[1;31mFAIL\033[0m";
+                            snprintf(nmse_str, sizeof(nmse_str), "(swap)");
                         }
                         if (moe_resident_size > 0 && llama_test_get_moe_resident_count(model_and_ctx_dev.first.get()) == 0) {
                             test_ok = false;

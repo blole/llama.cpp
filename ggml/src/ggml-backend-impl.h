@@ -133,6 +133,21 @@ extern "C" {
     GGML_API bool ggml_backend_meta_copy_matrices_async(ggml_backend_t meta_backend,
             const struct ggml_tensor * src, int64_t i_src, struct ggml_tensor * dst, int64_t i_dst, int64_t n);
 
+    // where the devices have the parts of each matrix of a tensor: the arguments of ggml_backend_tensor_get_2d_async
+    // for its first matrix, the next ones are tensor->nb[2] further on the device
+    struct ggml_backend_meta_matrix_part {
+        size_t index; // of the device
+        const struct ggml_tensor * tensor;
+        size_t offset;      // in the matrix in host memory
+        size_t size;
+        size_t n_copies;
+        size_t stride_tensor;
+        size_t stride_data;
+    };
+
+    // writes up to one part per device, returns the number of parts, 0 if the matrices are split in another way
+    GGML_API size_t ggml_backend_meta_matrix_parts(const struct ggml_tensor * tensor, struct ggml_backend_meta_matrix_part * parts);
+
     //
     // Backend (stream)
     //
