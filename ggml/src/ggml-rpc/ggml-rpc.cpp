@@ -1817,8 +1817,9 @@ static bool rpc_check_node(const ggml_tensor * node) {
 // the total to the devices. Nothing else waits, so the work after a reduction is launched before it is done.
 class rpc_hub {
 public:
-    // what goes over the socket and to and from the devices for few numbers; many always go as BF16
-    enum wire_t { WIRE_F32, WIRE_BF16, WIRE_Q8 };
+    // what goes over the socket and to and from the devices for few numbers; many go as BF16, or with WIRE_Q8_ALL,
+    // which is only a setting, in 8 bits too
+    enum wire_t { WIRE_F32, WIRE_BF16, WIRE_Q8, WIRE_Q8_ALL };
 
     static std::unique_ptr<rpc_hub> create(ggml_backend_t * backends, size_t n_backends) {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backends[0]));
@@ -1850,14 +1851,15 @@ public:
         hub_free(hub);
     }
 
-    // GGML_RPC_WIRE=f32|bf16|q8 in the client, which is told to the server
+    // GGML_RPC_WIRE=f32|bf16|q8|q8-all in the client, which is told to the server
     static wire_t wire_from_env() {
         const char * wire = std::getenv("GGML_RPC_WIRE");
-        return wire == nullptr ? WIRE_F32 : std::strcmp(wire, "q8") == 0 ? WIRE_Q8 : std::strcmp(wire, "bf16") == 0 ? WIRE_BF16 : WIRE_F32;
+        return wire == nullptr ? WIRE_F32 : std::strcmp(wire, "q8-all") == 0 ? WIRE_Q8_ALL : std::strcmp(wire, "q8") == 0 ? WIRE_Q8 : std::strcmp(wire, "bf16") == 0 ? WIRE_BF16 : WIRE_F32;
     }
 
     void start(socket_ptr sock, bool first, wire_t wire) {
-        wire_small = wire;
+        wire_small = wire == WIRE_Q8_ALL ? WIRE_Q8 : wire;
+        wire_large = wire == WIRE_Q8_ALL ? WIRE_Q8 : WIRE_BF16;
         peer = std::move(sock);
         is_first = first;
         thread = std::thread([this] { work(); });
@@ -1925,7 +1927,7 @@ private:
     pending_t pending[2];
 
     wire_t get_wire(int64_t ne) const {
-        return ne >= 32768 ? WIRE_BF16 : wire_small;
+        return ne >= 32768 ? wire_large : wire_small;
     }
     int64_t slot_count(int64_t ne) const {
         return SLOT_BYTES/(get_wire(ne) == WIRE_F32 ? sizeof(float) : sizeof(uint16_t));
@@ -1967,6 +1969,7 @@ private:
     ggml_backend_hub_free_t   hub_free = nullptr;
     ggml_backend_hub_launch_t launch   = nullptr;
     wire_t                    wire_small = WIRE_F32;
+    wire_t                    wire_large = WIRE_BF16;
     socket_ptr                peer;
     bool                      is_first = false;
     std::thread               thread;
@@ -1988,8 +1991,12 @@ private:
         for (int i = 0; i < hub->n_devices; i++) {
             for (int b = 0; b < hub->n_blocks; b++) {
                 const volatile int * p = signals + ggml_backend_hub_signal(hub, slot, i, b);
-                while (*p != token) {
+                for (int spins = 0; *p != token; spins++) {
                     relax();
+                    // that is many reductions ahead of the devices, and the thread in work() may need the core
+                    if (spins > 1000) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(20));
+                    }
                 }
             }
         }
@@ -2026,98 +2033,211 @@ private:
         }
     }
     // the scales of all blocks, then the values
-    RPC_HUB_SIMD static void to_q8(uint8_t * __restrict__ dst, const float * __restrict__ x, int n) {
-        const int n_blocks = (n + Q8_BLOCK - 1)/Q8_BLOCK;
-        float  * scales = (float *) dst;
-        int8_t * values = (int8_t *) (dst + n_blocks*sizeof(float));
-        for (int b = 0; b < n_blocks; b++) {
-            const int    m   = std::min(Q8_BLOCK, n - b*Q8_BLOCK);
-            const float * xb = x + b*Q8_BLOCK;
-            float max = 0.0f;
-            for (int i = 0; i < m; i++) {
-                const float a = xb[i] < 0.0f ? -xb[i] : xb[i];
-                max = a > max ? a : max;
+    RPC_HUB_SIMD static void to_q8(float * __restrict__ scales, int8_t * __restrict__ values, const float * __restrict__ x, int n) {
+        for (int i0 = 0, b = 0; i0 < n; i0 += Q8_BLOCK, b++) {
+            const int m = std::min(Q8_BLOCK, n - i0);
+            // the largest as whole numbers, which orders the same without the sign, and which compilers vectorize
+            int32_t bits[Q8_BLOCK] = {};
+            memcpy(bits, x + i0, m*sizeof(float));
+            int32_t max_bits = 0;
+            for (int i = 0; i < Q8_BLOCK; i++) {
+                const int32_t a = bits[i] & 0x7fffffff;
+                max_bits = a > max_bits ? a : max_bits;
             }
+            float max;
+            memcpy(&max, &max_bits, sizeof(max));
             const float inv = max > 0.0f ? 127.0f/max : 0.0f;
             scales[b] = max/127.0f;
             for (int i = 0; i < m; i++) {
-                const float v = xb[i]*inv;
-                values[b*Q8_BLOCK + i] = (int8_t) (int) (v + (v < 0.0f ? -0.5f : 0.5f));
+                const float v = x[i0 + i]*inv;
+                values[i0 + i] = (int8_t) (int) (v + (v < 0.0f ? -0.5f : 0.5f));
             }
         }
     }
-    RPC_HUB_SIMD static void add_q8(float * __restrict__ sum, const uint8_t * __restrict__ src, int n) {
-        const int n_blocks = (n + Q8_BLOCK - 1)/Q8_BLOCK;
-        const float  * scales = (const float *) src;
-        const int8_t * values = (const int8_t *) (src + n_blocks*sizeof(float));
-        for (int b = 0; b < n_blocks; b++) {
-            const int m = std::min(Q8_BLOCK, n - b*Q8_BLOCK);
+    RPC_HUB_SIMD static void add_q8(float * __restrict__ sum, const float * __restrict__ scales, const int8_t * __restrict__ values, int n) {
+        for (int i0 = 0, b = 0; i0 < n; i0 += Q8_BLOCK, b++) {
+            const int   m     = std::min(Q8_BLOCK, n - i0);
+            const float scale = scales[b];
             for (int i = 0; i < m; i++) {
-                sum[b*Q8_BLOCK + i] += scales[b]*values[b*Q8_BLOCK + i];
+                sum[i0 + i] += scale*values[i0 + i];
             }
         }
     }
 
-    static size_t encode(wire_t wire, uint8_t * dst, const float * x, int n) {
+    static size_t n_scales(int n) {
+        return (n + Q8_BLOCK - 1)/Q8_BLOCK;
+    }
+    static size_t wire_size(wire_t wire, int n) {
         switch (wire) {
-            case WIRE_F32:  memcpy(dst, x, n*sizeof(float)); return n*sizeof(float);
-            case WIRE_BF16: to_bf16((uint16_t *) dst, x, n); return n*sizeof(uint16_t);
-            case WIRE_Q8:   to_q8(dst, x, n);                return n + (n + Q8_BLOCK - 1)/Q8_BLOCK*sizeof(float);
+            case WIRE_F32:  return n*sizeof(float);
+            case WIRE_BF16: return n*sizeof(uint16_t);
+            case WIRE_Q8:   return n + n_scales(n)*sizeof(float);
+            case WIRE_Q8_ALL: break;
         }
         return 0;
     }
-    static void decode_add(wire_t wire, float * sum, const uint8_t * src, int n) {
+    // m of the n numbers in dst or src, from offset on, which is a multiple of Q8_BLOCK
+    static void encode(wire_t wire, uint8_t * dst, int n, int offset, const float * x, int m) {
         switch (wire) {
-            case WIRE_F32:  add_f32 (sum, (const float *) src, n);    break;
-            case WIRE_BF16: add_bf16(sum, (const uint16_t *) src, n); break;
-            case WIRE_Q8:   add_q8  (sum, src, n);                    break;
+            case WIRE_F32:  memcpy((float *) dst + offset, x, m*sizeof(float));                                              break;
+            case WIRE_BF16: to_bf16((uint16_t *) dst + offset, x, m);                                                        break;
+            case WIRE_Q8:   to_q8((float *) dst + offset/Q8_BLOCK, (int8_t *) dst + n_scales(n)*sizeof(float) + offset, x, m); break;
+            case WIRE_Q8_ALL: break;
+        }
+    }
+    static void decode_add(wire_t wire, float * sum, const uint8_t * src, int n, int offset, int m) {
+        switch (wire) {
+            case WIRE_F32:  add_f32 (sum, (const float *) src + offset, m);                                                                  break;
+            case WIRE_BF16: add_bf16(sum, (const uint16_t *) src + offset, m);                                                               break;
+            case WIRE_Q8:   add_q8  (sum, (const float *) src + offset/Q8_BLOCK, (const int8_t *) src + n_scales(n)*sizeof(float) + offset, m); break;
+            case WIRE_Q8_ALL: break;
         }
     }
 
+    // the devices use BF16 where the socket uses 8 bits
+    static wire_t device_wire(wire_t wire) {
+        return wire == WIRE_Q8 ? WIRE_BF16 : wire;
+    }
+
+    bool arrived(int token) const {
+        const int slot = token % N_SLOTS;
+        for (int i = 0; i < hub->n_devices; i++) {
+            for (int b = 0; b < hub->n_blocks; b++) {
+                if (hub->arrival[ggml_backend_hub_signal(hub, slot, i, b)] != token) {
+                    return false;
+                }
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return true;
+    }
+
+    // Each reduction is added up here, goes over the socket in both directions, and is finished with what came. All in
+    // one thread, which goes on with the arithmetic of one while the system sends and receives another.
     void work() {
-        std::vector<float>   sum(SLOT_BYTES/sizeof(uint16_t));
-        std::vector<uint8_t> send_buf(SLOT_BYTES);
-        std::vector<uint8_t> recv_buf(SLOT_BYTES);
+        static constexpr int WINDOW  = 8;       // reductions under way at once
+        static constexpr int UNSENT  = 3;       // of these, how many are added up ahead of the socket
+        static constexpr int STEP    = 16*1024; // numbers between two looks at the socket
+        static constexpr int PIECE   = 2*1024;  // numbers that stay in the L1 cache
+        static constexpr int N_SMALL = 32768;   // below this the delay counts, and waiting is worth a busy core
+
+        std::vector<uint8_t> send_buf(WINDOW*SLOT_BYTES);
+        std::vector<uint8_t> recv_buf(WINDOW*SLOT_BYTES);
+        float                sum[PIECE];
+
+        // the reduction that each step is at, and how far it is in it, in numbers or bytes
+        int added = 1, sent = 1, received = 1, finished = 1;
+        int    at_added = 0, at_finished = 0;
+        size_t at_sent  = 0, at_received = 0;
+
+        auto send_at = [&](int token) { return send_buf.data() + token % WINDOW*SLOT_BYTES; };
+        auto recv_at = [&](int token) { return recv_buf.data() + token % WINDOW*SLOT_BYTES; };
+
+        const bool stream = peer->can_stream();
 
         using clock = std::chrono::steady_clock;
-        auto last = clock::now();
-        for (int token = 1; ; token++) {
-            int spins = 0;
-            while (n_launched.load(std::memory_order_acquire) - token < 0) {
-                if (stop) {
-                    return;
-                }
-                if (++spins % 64 == 0 && clock::now() - last > RPC_BUSY_SPIN_IDLE_TIME) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(50));
-                }
-                relax();
-            }
-            const int      slot = token % N_SLOTS;
-            const task_t   task = tasks[slot];
-            const int      n    = task.count;
-            // the devices use BF16 where the socket uses 8 bits
-            const wire_t   dev  = task.wire == WIRE_Q8 ? WIRE_BF16 : task.wire;
+        auto last  = clock::now();
+        int  spins = 0;
+        while (true) {
+            const int launched = n_launched.load(std::memory_order_acquire);
+            bool moved = false;
 
-            wait(hub->arrival, slot, token);
-            if (!failed) {
-                std::fill(sum.begin(), sum.begin() + n, 0.0f);
-                for (int i = 0; i < hub->n_devices; i++) {
-                    decode_add(dev, sum.data(), hub->contrib[i] + slot*hub->slot_bytes, n);
-                }
-                const size_t size = encode(task.wire, send_buf.data(), sum.data(), n);
-                if (!peer->exchange_data(send_buf.data(), recv_buf.data(), size, is_first)) {
-                    // the devices must not wait for ever; the next reduction reports it
+            bool can_send = !failed && sent - added < 0;
+            bool can_recv = !failed && received - launched <= 0 && received - finished < WINDOW;
+            if (!stream && can_send) {
+                if (!peer->exchange_data(send_at(sent), recv_at(sent), wire_size(tasks[sent % N_SLOTS].wire, tasks[sent % N_SLOTS].count), is_first)) {
                     failed = true;
                 }
-                // both sides add the same rounded numbers, so that all devices get the same bits
-                std::fill(sum.begin(), sum.begin() + n, 0.0f);
-                decode_add(task.wire, sum.data(), send_buf.data(), n);
-                decode_add(task.wire, sum.data(), recv_buf.data(), n);
-                encode(dev, hub->result + slot*hub->slot_bytes, sum.data(), n);
+                sent++;
+                received++;
+                moved = true;
             }
-            std::atomic_thread_fence(std::memory_order_release);
-            hub->ready[slot*GGML_BACKEND_HUB_STRIDE] = token;
-            last = clock::now();
+            if (stream && can_send) {
+                const task_t & task = tasks[sent % N_SLOTS];
+                const size_t   size = wire_size(task.wire, task.count);
+                const ptrdiff_t  n  = peer->send_some(send_at(sent) + at_sent, size - at_sent);
+                failed = failed || n < 0;
+                moved  = moved  || n > 0;
+                at_sent += n > 0 ? n : 0;
+                if (at_sent == size) {
+                    at_sent = 0;
+                    sent++;
+                }
+            }
+            if (stream && can_recv) {
+                const task_t & task = tasks[received % N_SLOTS];
+                const size_t   size = wire_size(task.wire, task.count);
+                const ptrdiff_t  n  = peer->recv_some(recv_at(received) + at_received, size - at_received);
+                failed = failed || n < 0;
+                moved  = moved  || n > 0;
+                at_received += n > 0 ? n : 0;
+                if (at_received == size) {
+                    at_received = 0;
+                    received++;
+                }
+            }
+
+            // after a failure the devices must not wait for ever; the next reduction reports it
+            const bool can_finish = finished - added < 0 && (failed || (finished - sent < 0 && finished - received < 0));
+            const bool can_add    = added - launched <= 0 && added - finished < WINDOW && (failed || added - sent < UNSENT);
+            if (can_add && (at_added > 0 || arrived(added))) {
+                const task_t & task = tasks[added % N_SLOTS];
+                const wire_t   dev  = device_wire(task.wire);
+                const int      end  = failed ? task.count : std::min(at_added + STEP, task.count);
+                for (int i0 = at_added; i0 < end && !failed; i0 += PIECE) {
+                    const int m = std::min(PIECE, end - i0);
+                    std::fill(sum, sum + m, 0.0f);
+                    for (int i = 0; i < hub->n_devices; i++) {
+                        decode_add(dev, sum, hub->contrib[i] + added % N_SLOTS*hub->slot_bytes, task.count, i0, m);
+                    }
+                    encode(task.wire, send_at(added), task.count, i0, sum, m);
+                }
+                at_added = end;
+                if (at_added == task.count) {
+                    at_added = 0;
+                    added++;
+                }
+                moved = true;
+            } else if (can_finish) {
+                const task_t & task   = tasks[finished % N_SLOTS];
+                const wire_t   dev    = device_wire(task.wire);
+                uint8_t      * result = hub->result + finished % N_SLOTS*hub->slot_bytes;
+                const int      end    = failed ? task.count : std::min(at_finished + STEP, task.count);
+                for (int i0 = at_finished; i0 < end && !failed; i0 += PIECE) {
+                    const int m = std::min(PIECE, end - i0);
+                    // both sides add the same rounded numbers, so that all devices get the same bits
+                    std::fill(sum, sum + m, 0.0f);
+                    decode_add(task.wire, sum, send_at(finished), task.count, i0, m);
+                    decode_add(task.wire, sum, recv_at(finished), task.count, i0, m);
+                    encode(dev, result, task.count, i0, sum, m);
+                }
+                at_finished = end;
+                if (at_finished == task.count) {
+                    at_finished = 0;
+                    std::atomic_thread_fence(std::memory_order_release);
+                    hub->ready[finished % N_SLOTS*GGML_BACKEND_HUB_STRIDE] = finished;
+                    finished++;
+                }
+                moved = true;
+            }
+
+            if (moved) {
+                last  = clock::now();
+                spins = 0;
+                continue;
+            }
+            if (++spins % 64 == 0) {
+                const auto idle = clock::now() - last;
+                const bool busy = finished - launched <= 0;
+                if (!busy && stop) {
+                    return;
+                }
+                // while many numbers travel, a thread that spins only gets less of a busy CPU for the arithmetic
+                if (idle > (busy && tasks[finished % N_SLOTS].count >= N_SMALL ? std::chrono::microseconds(20) : RPC_BUSY_SPIN_IDLE_TIME)) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
+            }
+            relax();
         }
     }
 };
@@ -3272,7 +3392,7 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
     }
     state.pairwise_backend = backends[dev_id];
     if (use_hub) {
-        state.hub->start(state.peers[0], true, (rpc_hub::wire_t) std::min(all_can_use_backend_comm[1] >> RPC_COMM_WIRE_SHIFT, (int) rpc_hub::WIRE_Q8));
+        state.hub->start(state.peers[0], true, (rpc_hub::wire_t) ((all_can_use_backend_comm[1] >> RPC_COMM_WIRE_SHIFT) & rpc_hub::WIRE_Q8_ALL));
         state.allreduce_fn = comm_allreduce_hub;
         LOG_INFO("[%s] device %u using a hub, rank %u\n", __func__, dev_id, request.rank);
         response.ok = 1;

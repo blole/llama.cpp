@@ -28,7 +28,8 @@ Its history is never rewritten.
 | Busy slots' prompts kept on shutdown | [12](https://github.com/blole/llama.cpp/pull/12) | not offered | `--cache-disk` |
 | Mixture-of-experts prompts through MMQ on Maxwell | [29](https://github.com/blole/llama.cpp/pull/29) | not offered | always on |
 | Faster 8-bit dot products on Maxwell | [48](https://github.com/blole/llama.cpp/pull/48) | from `avivsinai/llama.cpp` aafff7bc | always on |
-| Sums between local cards and an rpc-server's | [13](https://github.com/blole/llama.cpp/pull/13), [18](https://github.com/blole/llama.cpp/pull/18) | not offered | always on; `GGML_RPC_NO_COMM=1`, `GGML_RPC_NO_HUB=1` turn it off |
+| Sums between local cards and an rpc-server's | [13](https://github.com/blole/llama.cpp/pull/13), [18](https://github.com/blole/llama.cpp/pull/18), [74](https://github.com/blole/llama.cpp/pull/74) | not offered | always on; `GGML_RPC_NO_COMM=1`, `GGML_RPC_NO_HUB=1` turn it off |
+| The same with large sums in 8 bits, for a slow network | [74](https://github.com/blole/llama.cpp/pull/74) | not offered | `GGML_RPC_WIRE=q8-all` in the client; slightly less exact |
 | Draft only while few chats write at once | [53](https://github.com/blole/llama.cpp/pull/53) | not offered | `--spec-draft-max-slots` |
 | Faster writing with a quantized chat cache | [31](https://github.com/blole/llama.cpp/pull/31) | [35868](https://github.com/ggml-org/llama.cpp/pull/35868) at a1d25191b | always on |
 | Qwen4: read only the picked parts of a long chat | [15](https://github.com/blole/llama.cpp/pull/15) | not offered | always on without an RTX card or over RPC |
