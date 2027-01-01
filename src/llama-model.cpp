@@ -1195,7 +1195,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         std::vector<float> tensor_split_scan;
         tensor_split_scan.reserve(ud->n_devices);
         for (size_t j = 0; j < ud->n_devices; j++) {
-            tensor_split_scan.push_back(tensor_split == nullptr ? 0.0f : tensor_split[(j + tc.rotation) % ud->n_devices]);
+            tensor_split_scan.push_back(tensor_split == nullptr ? 0.0f : tensor_split[ud->i_device + (j + tc.rotation) % ud->n_devices]);
             if (j > 0) {
                 tensor_split_scan[j] += tensor_split_scan[j - 1];
             }
@@ -2045,10 +2045,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // calculate the split points
-    bool all_zero = tensor_split == nullptr || std::all_of(tensor_split, tensor_split + n_devices(), [](float x) { return x == 0.0f; });
-    std::vector<float> splits(n_devices());
-    if (all_zero) {
+    std::vector<float> splits = split_by_device(tensor_split);
+    if (splits.empty()) {
         // default split, by free memory
+        splits.resize(n_devices());
         for (size_t i = 0; i < n_devices(); ++i) {
             ggml_backend_dev_t dev = devices[i].dev;
             size_t total;
@@ -2063,8 +2063,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             splits[i] = free;
         }
-    } else {
-        std::copy(tensor_split, tensor_split + n_devices(), splits.begin());
     }
 
     // sum and normalize the splits to get the split points
@@ -2775,6 +2773,31 @@ const float * llama_model::tensor_split() const {
     return params.tensor_split;
 }
 
+const llama_meta_device_get_split_state_userdata * llama_model::split_group(ggml_backend_dev_t dev) const {
+    for (size_t i = 0; i < split_groups.size(); ++i) {
+        if (devices[i].dev == dev) {
+            return &split_groups[i];
+        }
+    }
+    return nullptr;
+}
+
+std::vector<float> llama_model::split_by_device(const float * split) const {
+    std::vector<float> res;
+    if (split == nullptr) {
+        return res;
+    }
+    for (size_t i = 0; i < n_devices(); ++i) {
+        const size_t first = split_groups.empty() ? i : split_groups[i].i_device;
+        const size_t n     = split_groups.empty() ? 1 : split_groups[i].n_devices;
+        res.push_back(std::accumulate(split + first, split + first + n, 0.0f));
+    }
+    if (std::all_of(res.begin(), res.end(), [](float x) { return x == 0.0f; })) {
+        res.clear();
+    }
+    return res;
+}
+
 uint32_t llama_model::n_gpu_layers() const {
     // note: plus 1 for the "output" layer
     return params.n_gpu_layers >= 0 ? params.n_gpu_layers : llama_model_n_layer_offload(this) + 1;
@@ -3424,6 +3447,7 @@ llama_model_params llama_model_default_params() {
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,
+        /*.split_groups                =*/ nullptr,
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,

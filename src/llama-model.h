@@ -707,6 +707,7 @@ struct llama_device {
 
 struct llama_meta_device_get_split_state_userdata {
     size_t                     n_devices;
+    size_t                     i_device; // the first device of the group in tensor_split
     const struct llama_model * model;
 };
 
@@ -1028,7 +1029,8 @@ struct llama_model {
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
     // statically allocated context for assigning
-    struct llama_meta_device_get_split_state_userdata get_split_state_ud;
+    // with a tensor split: the group of devices behind each entry of devices, which keeps a pointer to it
+    std::vector<llama_meta_device_get_split_state_userdata> split_groups;
 
     int64_t t_load_us  = 0;
     int64_t t_start_us = 0;
@@ -1047,6 +1049,13 @@ struct llama_model {
     size_t n_tensors() const;
     size_t n_devices() const;
     const float * tensor_split() const;
+
+    // the group of a device of the model, NULL without a tensor split
+    const llama_meta_device_get_split_state_userdata * split_group(ggml_backend_dev_t dev) const;
+
+    // proportions per GPU (e.g. tensor_split) as one value per entry of devices: groups of a tensor split get their sum
+    // empty if there are none or all are 0
+    std::vector<float> split_by_device(const float * split) const;
 
     uint32_t n_gpu_layers() const;
     llama_split_mode split_mode() const;

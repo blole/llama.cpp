@@ -4223,7 +4223,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         // copy a bit extra to ensure there are no NaNs in the padding of the last expert, this is necessary for MMQ in the CUDA backend
         const size_t offset  = next*expert_size;
         // the devices of a tensor split take slices of whole experts
-        const bool   whole   = lctx->model.split_mode() == LLAMA_SPLIT_MODE_TENSOR;
+        const bool   whole   = ggml_backend_is_meta(backend);
         const size_t padding = last < n_expert - 1 ? (whole ? expert_size : std::min<size_t>(expert_size, 512)) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
         // the copies from device memory include the padding, except those of a tensor split
@@ -5584,7 +5584,7 @@ llama_context * llama_init_from_model(
             LLAMA_LOG_ERROR("%s: SPLIT_MODE_TENSOR requires flash_attn to be enabled\n", __func__);
             return nullptr;
         }
-        if (model->get_split_state_ud.n_devices == 1) {
+        if (model->split_groups.size() == 1 && model->split_groups[0].n_devices == 1) {
             LLAMA_LOG_WARN("%s: SPLIT_MODE_TENSOR being used for a single device is not recommended\n", __func__);
         }
     }

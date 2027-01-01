@@ -1318,7 +1318,7 @@ struct llama_moe_cache::impl {
 
     // split mode tensor: one meta backend with all the devices, which splits each cached expert like the weights of the model,
     // so that every device looks up the same slots and gets its slice of the missing experts
-    bool tensor_parallel = false;
+    bool tensor_parallel = false; // the layers of a device with host experts are split
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -1365,7 +1365,6 @@ struct llama_moe_cache::impl {
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t host_size, const float * cache_split) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)), host_size(host_size),
             n_layer_main((int32_t) model.hparams.n_layer()) {
-        tensor_parallel = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR;
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU || dev_type == GGML_BACKEND_DEVICE_TYPE_META) {
@@ -1415,6 +1414,7 @@ struct llama_moe_cache::impl {
                 continue;
             }
             const int32_t id = (int32_t) (it_dev - devices.begin());
+            tensor_parallel = tensor_parallel || ggml_backend_is_meta(it_dev->backend);
 
             std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows(experts.size(), { 0, 0 });
             size_t n_scalar = 0;
@@ -1447,7 +1447,7 @@ struct llama_moe_cache::impl {
             const auto & ml = model.layers[il];
             const bool biases = ml.ffn_gate_exps_b != nullptr || ml.ffn_up_exps_b != nullptr || ml.ffn_gate_up_exps_b != nullptr;
             auto same_split = [&](const ggml_tensor * a, const ggml_tensor * b) {
-                auto ud = model.get_split_state_ud;
+                auto ud = *model.split_group(model.dev_layer(il));
                 const auto sa = llama_meta_device_get_split_state(a, &ud);
                 const auto sb = llama_meta_device_get_split_state(b, &ud);
                 return sa.axis == sb.axis && sa.n_segments == sb.n_segments && std::equal(sa.ne, sa.ne + sa.n_segments*ud.n_devices, sb.ne);
@@ -1455,7 +1455,7 @@ struct llama_moe_cache::impl {
 
             auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) {
                 return g.id == id && llama_moe_cache_same_layout(g.ref, experts) && g.scale_rows == scale_rows &&
-                    (!tensor_parallel || !biases || same_split(g.ref[0], experts[0]));
+                    (!biases || !ggml_backend_is_meta(it_dev->backend) || same_split(g.ref[0], experts[0]));
             });
             if (it == groups.end()) {
                 groups.emplace_back();
@@ -1527,17 +1527,18 @@ struct llama_moe_cache::impl {
 
         // the budget is split among the devices with host experts by cache_split, tensor_split, or free memory
         if (cache_split != nullptr) {
-            for (size_t i = 0; i < model.n_devices(); ++i) {
+            const size_t n_split = model.split_groups.empty() ? model.n_devices() : model.split_groups.back().i_device + model.split_groups.back().n_devices;
+            for (size_t i = 0; i < n_split; ++i) {
                 if (!std::isfinite(cache_split[i]) || cache_split[i] < 0.0f) {
                     throw std::invalid_argument("invalid moe_cache_split value");
                 }
             }
         }
-        const bool has_cache_split = cache_split != nullptr &&
-            std::any_of(cache_split, cache_split + model.n_devices(), [](float x) { return x > 0.0f; });
-        const float * split = has_cache_split ? cache_split : model.tensor_split();
-        const bool split_by_free = split == nullptr ||
-            std::all_of(split, split + model.n_devices(), [](float x) { return x == 0.0f; });
+        std::vector<float> split = model.split_by_device(cache_split);
+        if (split.empty()) {
+            split = model.split_by_device(model.tensor_split());
+        }
+        const bool split_by_free = split.empty();
         double split_sum = 0.0;
         for (device & d : devices) {
             if (d.host_bytes == 0) {
@@ -2900,7 +2901,7 @@ struct llama_moe_cache::impl {
         }
 
         ggml_tensor * bank = g.banks[b.ip];
-        if (tensor_parallel) {
+        if (ggml_backend_is_meta(backend)) {
             if (!ggml_backend_meta_copy_matrices_async(backend, bank, slots[e], dst, e, n)) {
                 return 0;
             }

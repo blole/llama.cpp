@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <ctime>
 #include <stdexcept>
 #include <vector>
@@ -154,29 +155,64 @@ int64_t llama_time_us(void) {
     return ggml_time_us();
 }
 
+// adds the devices of a tensor split to the model: a meta device for each group of devices
+// returns true on success
+static bool llama_prepare_split_groups(const llama_model_params & params, llama_model * model, std::vector<ggml_backend_dev_t> devs) {
+    if (devs.empty()) {
+        LLAMA_LOG_ERROR("%s: LLAMA_SPLIT_MODE_TENSOR needs >= 1 devices\n", __func__);
+        return false;
+    }
+
+    std::vector<size_t> n_devs;
+    if (params.split_groups != nullptr) {
+        for (const int32_t * n = params.split_groups; *n != 0; ++n) {
+            n_devs.push_back(std::max(*n, 0));
+        }
+    }
+    if (n_devs.empty()) {
+        n_devs.push_back(devs.size());
+    }
+    if (std::accumulate(n_devs.begin(), n_devs.end(), size_t(0)) != devs.size() || std::count(n_devs.begin(), n_devs.end(), size_t(0)) > 0) {
+        LLAMA_LOG_ERROR("%s: the split groups must have >= 1 devices each and %zu in total\n", __func__, devs.size());
+        return false;
+    }
+
+    // the meta devices keep pointers to the elements
+    model->split_groups.reserve(n_devs.size());
+
+    size_t i_device = 0;
+    for (const size_t n : n_devs) {
+        model->split_groups.push_back({ n, i_device, model });
+        if (n == 1 && n_devs.size() > 1) {
+            LLAMA_LOG_INFO("%s: using device %zu without a split\n", __func__, i_device);
+            model->devices.push_back({false, devs[i_device]});
+        } else {
+            LLAMA_LOG_INFO("%s: creating a Meta device with %zu devices\n", __func__, n);
+            model->devices.push_back({
+                true, ggml_backend_meta_device(
+                devs.data() + i_device, n, llama_meta_device_get_split_state, &model->split_groups.back())
+            });
+        }
+        for (size_t i = i_device; i < i_device + n; ++i) {
+            LLAMA_LOG_INFO("%s: - device %zu: %s (%s)\n", __func__, i, ggml_backend_dev_name(devs[i]), ggml_backend_dev_description(devs[i]));
+        }
+        i_device += n;
+    }
+    return true;
+}
+
 // returns true on success
 static bool llama_prepare_model_devices(const llama_model_params & params, llama_model * model) {
     // create list of devices to use with this model
     if (params.devices) {
         if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
-            size_t n_devs = 0;
-            while (params.devices[n_devs]) {
-                n_devs++;
+            std::vector<ggml_backend_dev_t> devs;
+            for (ggml_backend_dev_t * dev = params.devices; *dev; ++dev) {
+                devs.push_back(*dev);
             }
-            if (n_devs == 0) {
-                LLAMA_LOG_ERROR("%s: LLAMA_SPLIT_MODE_TENSOR needs >= 1 devices\n", __func__);
+            if (!llama_prepare_split_groups(params, model, std::move(devs))) {
                 return false;
             }
-            LLAMA_LOG_INFO("%s: creating a Meta device with %zu devices\n", __func__, n_devs);
-            for (size_t i = 0; i < n_devs; ++i) {
-                LLAMA_LOG_INFO("%s: - device %zu: %s\n", __func__, i, ggml_backend_dev_name(params.devices[i]));
-            }
-            model->get_split_state_ud.n_devices = n_devs;
-            model->get_split_state_ud.model = model;
-            model->devices.push_back({
-                true, ggml_backend_meta_device(
-                params.devices, n_devs, llama_meta_device_get_split_state, &model->get_split_state_ud)
-            });
         } else {
             for (ggml_backend_dev_t * dev = params.devices; *dev; ++dev) {
                 model->devices.push_back({false, *dev});
@@ -201,23 +237,9 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
                 }
                 devs.push_back(dev);
             }
-            if (devs.empty()) {
-                LLAMA_LOG_ERROR("%s: LLAMA_SPLIT_MODE_TENSOR needs >= 1 devices\n", __func__);
+            if (!llama_prepare_split_groups(params, model, std::move(devs))) {
                 return false;
             }
-
-            LLAMA_LOG_INFO("%s: creating a Meta device for tensor parallelism from %zu devices:\n", __func__, devs.size());
-            for (size_t i = 0; i < devs.size(); ++i) {
-                LLAMA_LOG_INFO("%s: - device %zu: %s (%s)\n", __func__, i, ggml_backend_dev_name(devs[i]), ggml_backend_dev_description(devs[i]));
-            }
-
-            GGML_ASSERT(!devs.empty());
-            model->get_split_state_ud.n_devices = devs.size();
-            model->get_split_state_ud.model     = model;
-            gpus.push_back({
-                true, ggml_backend_meta_device(
-                devs.data(), devs.size(), llama_meta_device_get_split_state, &model->get_split_state_ud)
-            });
         } else {
             for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
                 ggml_backend_dev_t dev = ggml_backend_dev_get(i);
