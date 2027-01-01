@@ -213,8 +213,29 @@ static bool ggml_backend_meta_device_offload_op(ggml_backend_dev_t dev, const gg
     }
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
-    return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),
-        [op](ggml_backend_dev_t simple_dev) { return ggml_backend_dev_offload_op(simple_dev, op); });
+    // a device without a part of the experts gets no upload, so it has no say
+    ggml_backend_meta_split_state split_state = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
+    if (op->src[0] != nullptr) {
+        split_state = meta_dev_ctx->get_split_state(op->src[0], meta_dev_ctx->get_split_state_ud);
+    }
+    const size_t n_devs = meta_dev_ctx->simple_devs.size();
+    auto has_part = [&](size_t j) {
+        if (split_state.axis < 0 || split_state.axis >= GGML_MAX_DIMS) {
+            return true;
+        }
+        for (size_t s = 0; s < split_state.n_segments; s++) {
+            if (split_state.ne[s*n_devs + j] > 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (size_t j = 0; j < n_devs; j++) {
+        if (has_part(j) && !ggml_backend_dev_offload_op(meta_dev_ctx->simple_devs[j], op)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // one event per simple device
