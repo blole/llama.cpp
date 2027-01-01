@@ -626,10 +626,11 @@ struct moe_cache_reader {
         const uint8_t * src;  // in a mapping
         size_t          size;
         uint8_t       * host_dst = nullptr; // optional persistent host copy
+        size_t          unit     = 0; // if not 0, the pieces are whole multiples of it: the devices of a tensor split take slices of whole experts
     };
 
     static constexpr int32_t n_threads = 8;
-    static constexpr size_t  slot_size = 2ull*1024*1024; // per read
+    size_t slot_size = 2ull*1024*1024; // per read
     static constexpr int32_t n_slots   = 4*n_threads;    // per device, so that the reads run ahead of the uploads
 
 #ifdef _WIN32
@@ -682,6 +683,7 @@ struct moe_cache_reader {
 
     // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
     std::vector<std::thread> workers;
+    std::mutex mutex_use; // of read() and upload(), which can be called from different threads
     std::mutex mutex;
     std::condition_variable cv_work;
     std::condition_variable cv_done;
@@ -691,7 +693,8 @@ struct moe_cache_reader {
     size_t n_taken = 0;
     bool   stop    = false;
 
-    moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
+    // max_unit is the largest unit of the ranges, buft the host buffer type for the uploads, nullptr = that of each backend
+    moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends, size_t max_unit = 0, ggml_backend_buffer_type_t buft_host = nullptr) {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
@@ -735,9 +738,10 @@ struct moe_cache_reader {
             return;
         }
         this->align_max = align_max;
+        slot_size = GGML_PAD(std::max(slot_size, max_unit + 2*align_max), align_max);
         for (ggml_backend_t backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+            ggml_backend_buffer_type_t buft = buft_host != nullptr ? buft_host : ggml_backend_dev_host_buffer_type(dev);
             size_t pad = 0;
 #if defined(__APPLE__)
             // unified memory: no pinned host buffer type, the device reads a CPU buffer directly
@@ -764,11 +768,7 @@ struct moe_cache_reader {
         for (int32_t i = 0; i < n_threads; ++i) {
             workers.emplace_back([this] { worker(); });
         }
-        if (backends.empty()) {
-            LLAMA_LOG_INFO("%s: reading the experts into the host tier with direct I/O, %d threads\n", __func__, n_threads);
-        } else {
-            LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
-        }
+        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %.2f MiB per device\n", __func__, n_threads, n_slots, slot_size/1024.0/1024.0);
 #else
         GGML_UNUSED(model);
         GGML_UNUSED(backends);
@@ -888,7 +888,8 @@ struct moe_cache_reader {
         for (size_t done = 0; done < r.size; ) {
             const size_t offs   = (r.src - f.addr) + done;
             const size_t skew   = offs & (f.align - 1);
-            const size_t n      = std::min(r.size - done, slot_size - skew);
+            const size_t room   = slot_size - skew;
+            const size_t n      = std::min(r.size - done, r.unit == 0 ? room : room - room%r.unit);
             const size_t n_read = GGML_PAD(skew + n, f.align);
             const size_t start  = offs - skew;
             pieces.push_back({ f.fd, start, n_read, std::min(n_read, f.size - start), f.align, nullptr, r.dst, r.offs + done, r.src + done,
@@ -899,6 +900,7 @@ struct moe_cache_reader {
 
     // copies the ranges to their host_dst
     void read(const std::vector<range> & ranges) {
+        std::lock_guard<std::mutex> lock_use(mutex_use);
         // the workers are idle between reads
         pieces.clear();
         for (const range & r : ranges) {
@@ -930,6 +932,7 @@ struct moe_cache_reader {
 
     // the ranges outside of the mappings with direct I/O are uploaded from their source
     void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
+        std::lock_guard<std::mutex> lock_use(mutex_use);
         const auto it = stages.find(backend);
         if (!ok || it == stages.end()) {
             for (const range & r : ranges) {
@@ -970,10 +973,13 @@ struct moe_cache_reader {
                 if (s.busy) {
                     if (s.event) {
                         ggml_backend_event_synchronize(s.event);
+                        s.busy = false;
                     } else {
                         ggml_backend_synchronize(backend);
+                        for (slot & other : st.slots) {
+                            other.busy = false;
+                        }
                     }
-                    s.busy = false;
                 }
                 pieces[n_disp].buf = s.data;
                 {
@@ -1391,7 +1397,6 @@ struct llama_moe_cache::impl {
     } hl;
 
     std::unique_ptr<moe_cache_reader> reader;
-    std::unique_ptr<moe_cache_reader> tier_reader; // reads the misses of the lookups by the host within the graph into the host tier
     std::vector<moe_cache_reader::range> uploads;
     std::vector<moe_cache_reader::range> reads; // of lookup() into the host tier
     moe_cache_pins pins;
@@ -2006,17 +2011,20 @@ struct llama_moe_cache::impl {
                 if (env_direct_io != nullptr && *env_direct_io != '\0') {
                     direct_io = atoi(env_direct_io) != 0;
                 }
-                // the pieces of the reader do not end at whole experts, which the meta backend needs to split them,
-                // so with a tensor split only the host tier is read with direct I/O (see lookup())
-                const bool has_tier = std::any_of(devices.begin(), devices.end(), [](const device & d) { return d.host_buf_size > 0; });
-                direct_io = direct_io && (!tensor_parallel || has_tier);
                 LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
                     mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
                     env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
                 if (direct_io && tensor_parallel) {
-                    tier_reader = std::make_unique<moe_cache_reader>(model, std::vector<ggml_backend_t>());
-                    if (tier_reader->files.empty()) {
-                        tier_reader.reset();
+                    size_t max_expert = 0;
+                    for (const layer & l : layers) {
+                        for (const ggml_tensor * t : l.experts) {
+                            max_expert = std::max(max_expert, t->nb[2]);
+                        }
+                    }
+                    reader = std::make_unique<moe_cache_reader>(model, std::vector<ggml_backend_t>{ devices[0].backend }, max_expert, devices[0].host_buft);
+                    // without a buffer for the uploads it still reads into the host tier
+                    if (reader->files.empty()) {
+                        reader.reset();
                     }
                 } else if (direct_io) {
                     std::vector<ggml_backend_t> cache_backends;
@@ -2494,8 +2502,8 @@ struct llama_moe_cache::impl {
 
     // reads the experts in reads, all at the same time
     void read_tier() {
-        if (tier_reader) {
-            tier_reader->read(reads);
+        if (reader) {
+            reader->read(reads);
             return;
         }
         if (reads.size() > 1) {
@@ -3131,7 +3139,7 @@ struct llama_moe_cache::impl {
     void upload_model(ggml_backend_t backend, const ggml_tensor * w, size_t src_offs, ggml_tensor * dst, size_t dst_offs, size_t size, uint8_t * host) {
         const uint8_t * src = (const uint8_t *) w->data + src_offs;
         if (reader && !pins.has(w)) {
-            uploads.push_back({ dst, dst_offs, src, size, host });
+            uploads.push_back({ dst, dst_offs, src, size, host, tensor_parallel ? w->nb[2] : 0 });
             return;
         }
         if (host != nullptr) {
@@ -3769,7 +3777,7 @@ struct llama_moe_cache::impl {
                     if (!g.host) {
                         read_upload(w, src, bank, offs, n*expert_size);
                     } else if (use_reader) {
-                        uploads.push_back({ bank, offs, (const uint8_t *) w->data + src, n*expert_size });
+                        uploads.push_back({ bank, offs, (const uint8_t *) w->data + src, n*expert_size, nullptr, tensor_parallel ? expert_size : 0 });
                         reader->upload(backend, uploads);
                         uploads.clear();
                     } else {
@@ -3857,10 +3865,8 @@ struct llama_moe_cache::impl {
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
-        for (const auto * r : { reader.get(), tier_reader.get() }) {
-            if (r != nullptr) {
-                LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", r->bytes/1024.0/1024.0, r->ok ? "" : ", disabled after a failed read");
-            }
+        if (reader) {
+            LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
         }
         if (stats_tier.hits + stats_tier.misses > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu expert tensors uploaded from the host cache, %.2f MiB, %zu from the model files\n",
@@ -4166,7 +4172,7 @@ bool llama_moe_cache::upload_experts(ggml_backend_t backend, const ggml_tensor *
     if (!pimpl->reader || pimpl->pins.has(w)) {
         return false;
     }
-    pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
+    pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size, nullptr, pimpl->tensor_parallel ? w->nb[2] : 0 });
     return true;
 }
 
