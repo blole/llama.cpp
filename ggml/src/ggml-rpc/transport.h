@@ -18,6 +18,11 @@ struct socket_t {
     // Sends and receives size bytes at the same time, which one side sending first would not. send_first
     // breaks the tie where the transport can only do one of them at a time; it must differ between the sides.
     bool exchange_data(const void * send_buf, void * recv_buf, size_t size, bool send_first);
+    // Whether the calls below work, which never wait: they send or receive what is possible right now and return
+    // how much that was, or -1 if the connection is lost. Otherwise there is only exchange_data().
+    bool can_stream() const;
+    ptrdiff_t send_some(const void * data, size_t size);
+    ptrdiff_t recv_some(void * data, size_t size);
     // Must be called at every message boundary: the RDMA transport coalesces
     // writes into fixed-size frames and posts the trailing partial frame only
     // here. No-op on TCP.

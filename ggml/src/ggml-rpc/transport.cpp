@@ -218,6 +218,9 @@ struct socket_t::impl {
     bool send_data(const void * data, size_t size);
     bool recv_data(void * data, size_t size);
     bool exchange_data(const void * send_buf, void * recv_buf, size_t size, bool send_first);
+    bool can_stream() const;
+    ptrdiff_t send_some(const void * data, size_t size);
+    ptrdiff_t recv_some(void * data, size_t size);
     bool flush();
     void get_caps(uint8_t * local_caps);
     void update_caps(const uint8_t * remote_caps);
@@ -924,6 +927,36 @@ bool socket_t::impl::exchange_data(const void * send_buf, void * recv_buf, size_
     return recv_data(recv_buf, size) && send_data(send_buf, size) && flush();
 }
 
+bool socket_t::impl::can_stream() const {
+#ifdef _WIN32
+    return false;
+#else
+    return !use_rdma;
+#endif
+}
+
+ptrdiff_t socket_t::impl::send_some(const void * data, size_t size) {
+#ifdef _WIN32
+    GGML_UNUSED(data);
+    GGML_UNUSED(size);
+    return -1;
+#else
+    const ssize_t n = send(fd, (const char *) data, std::min(size, MAX_CHUNK_SIZE), MSG_DONTWAIT);
+    return n >= 0 ? n : errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? 0 : -1;
+#endif
+}
+
+ptrdiff_t socket_t::impl::recv_some(void * data, size_t size) {
+#ifdef _WIN32
+    GGML_UNUSED(data);
+    GGML_UNUSED(size);
+    return -1;
+#else
+    const ssize_t n = recv(fd, (char *) data, std::min(size, MAX_CHUNK_SIZE), MSG_DONTWAIT);
+    return n > 0 ? n : n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1;
+#endif
+}
+
 void socket_t::impl::get_caps(uint8_t * local_caps) {
     memset(local_caps, 0, RPC_CONN_CAPS_SIZE);
 #ifdef GGML_RPC_RDMA
@@ -1038,6 +1071,18 @@ bool socket_t::recv_data(void * data, size_t size) {
 
 bool socket_t::exchange_data(const void * send_buf, void * recv_buf, size_t size, bool send_first) {
     return pimpl->exchange_data(send_buf, recv_buf, size, send_first);
+}
+
+bool socket_t::can_stream() const {
+    return pimpl->can_stream();
+}
+
+ptrdiff_t socket_t::send_some(const void * data, size_t size) {
+    return pimpl->send_some(data, size);
+}
+
+ptrdiff_t socket_t::recv_some(void * data, size_t size) {
+    return pimpl->recv_some(data, size);
 }
 
 void socket_t::set_busy_poll(bool on) {
