@@ -88,6 +88,7 @@ enum rpc_cmd {
     RPC_CMD_NONE,
     RPC_CMD_COMM_ALLREDUCE_BEGIN,
     RPC_CMD_COMM_ALLREDUCE_WAIT,
+    RPC_CMD_COMM_ADD_DEVICE,
     RPC_CMD_COUNT,
 };
 
@@ -120,6 +121,7 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
         case RPC_CMD_COMM_FREE:         return "COMM_FREE";
         case RPC_CMD_COMM_ALLREDUCE_BEGIN: return "COMM_ALLREDUCE_BEGIN";
         case RPC_CMD_COMM_ALLREDUCE_WAIT:  return "COMM_ALLREDUCE_WAIT";
+        case RPC_CMD_COMM_ADD_DEVICE:   return "COMM_ADD_DEVICE";
         case RPC_CMD_SUPPORTS_OP_BATCH: return "SUPPORTS_OP_BATCH";
         case RPC_CMD_SUPPORTS_OP:       return "SUPPORTS_OP";
         case RPC_CMD_NONE:              return "NONE";
@@ -144,6 +146,7 @@ struct rpc_msg_hello_req {
 // server feature flags in rpc_msg_hello_rsp::flags
 enum rpc_dispatcher_flags : uint8_t {
     RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH = 1 << 0, // client should try SET_TENSOR_HASH before sending tensor data
+    RPC_DISPATCHER_FLAGS_COMM_ADD_DEVICE  = 1 << 1, // the server knows RPC_CMD_COMM_ADD_DEVICE
 };
 
 struct rpc_msg_hello_rsp {
@@ -314,6 +317,13 @@ struct rpc_msg_comm_allreduce_wait_req {
     uint32_t group;
 };
 
+// Before COMM_INIT of `device`: `added` is to share its communicator. Of each reduction, every device's tensor
+// still comes in a command of its own, and it starts with the last of them.
+struct rpc_msg_comm_add_device_req {
+    uint32_t device;
+    uint32_t added;
+};
+
 // SET_TENSOR header, followed by the data
 struct rpc_msg_set_tensor_req {
     rpc_tensor tensor;
@@ -468,6 +478,7 @@ RPC_MSG_TYPES(RPC_CMD_COMM_ALLREDUCE,    rpc_msg_comm_allreduce_req,    void);
 RPC_MSG_TYPES(RPC_CMD_COMM_FREE,         rpc_msg_comm_free_req,         void);
 RPC_MSG_TYPES(RPC_CMD_COMM_ALLREDUCE_BEGIN, rpc_msg_comm_allreduce_begin_req, void);
 RPC_MSG_TYPES(RPC_CMD_COMM_ALLREDUCE_WAIT,  rpc_msg_comm_allreduce_wait_req,  void);
+RPC_MSG_TYPES(RPC_CMD_COMM_ADD_DEVICE,   rpc_msg_comm_add_device_req,   void);
 RPC_MSG_TYPES(RPC_CMD_SUPPORTS_OP,       rpc_msg_supports_op_req,       rpc_msg_supports_op_rsp);
 
 #undef RPC_MSG_TYPES
@@ -852,6 +863,7 @@ public:
     void work();
 
     bool get_send_tensor_hash() const { return flags & RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH; }
+    bool get_comm_add_device() const { return flags & RPC_DISPATCHER_FLAGS_COMM_ADD_DEVICE; }
 
     ~rpc_dispatcher();
 
@@ -2259,6 +2271,13 @@ struct rpc_comm_state {
     // Reduces without waiting, if the backend can.
     std::unique_ptr<rpc_hub> hub;
 
+    // In a server, only with the hub: the devices that share this communicator, this one first, and of the next
+    // reduction the tensors that have come so far. A device that was added to another's only has its number.
+    std::vector<ggml_backend_t> hub_backends;
+    std::vector<uint32_t>       hub_devices;
+    std::vector<ggml_tensor>    hub_tensors;
+    int64_t                     added_to = -1;
+
     // The backend's communicator. Null on the pairwise path, which has none.
     void *                              backend_comm_ctx = nullptr;
 
@@ -2447,7 +2466,7 @@ static bool comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tensors) {
 
 static bool comm_allreduce_hub(void * comm_ctx_v, ggml_tensor ** tensors) {
     rpc_comm_state & state = *(rpc_comm_state *) comm_ctx_v;
-    return state.hub->allreduce(&state.pairwise_backend, tensors);
+    return state.hub->allreduce(state.hub_backends.data(), tensors);
 }
 
 // What a rank can use besides the pairwise exchange. A communicator uses what all its ranks can.
@@ -2494,6 +2513,7 @@ public:
     bool comm_free(const rpc_msg_comm_free_req & request);
     bool comm_allreduce_begin(const rpc_msg_comm_allreduce_begin_req & request);
     bool comm_allreduce_wait(const rpc_msg_comm_allreduce_wait_req & request);
+    bool comm_add_device(const rpc_msg_comm_add_device_req & request);
     bool has_comm() const {
         return std::any_of(comm_states.begin(), comm_states.end(), [](const rpc_comm_state & s) { return s.allreduce_fn != nullptr; });
     }
@@ -2522,6 +2542,10 @@ private:
     void sync_device(uint32_t dev_id);
     void sync_all_backends();
     void retire_graph(uint32_t device, stored_graph && sg);
+    // the communicator that a device has or shares, or null
+    rpc_comm_state * get_comm(uint32_t dev_id);
+    // adds a device's tensor to the communicator's next reduction; true once all of them are there
+    bool comm_add_tensor(rpc_comm_state & state, uint32_t dev_id, const ggml_tensor * tensor, std::vector<ggml_tensor *> & tensors, bool & ok);
     void comm_free_device(uint32_t dev_id);
     bool get_cached_file(uint64_t hash, std::vector<uint8_t> & data);
     ggml_tensor * deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor);
@@ -2550,7 +2574,7 @@ void rpc_server::hello(rpc_msg_hello_rsp & response) {
     response.major = RPC_PROTO_MAJOR_VERSION;
     response.minor = RPC_PROTO_MINOR_VERSION;
     response.patch = RPC_PROTO_PATCH_VERSION;
-    response.flags = cache_dir ? RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH : 0;
+    response.flags = RPC_DISPATCHER_FLAGS_COMM_ADD_DEVICE | (cache_dir ? RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH : 0);
     LOG_DBG("[%s] version: %d.%d.%d\n", __func__, response.major, response.minor, response.patch);
 }
 
@@ -3275,8 +3299,57 @@ void rpc_server::sync_all_backends() {
     }
 }
 
+rpc_comm_state * rpc_server::get_comm(uint32_t dev_id) {
+    if (dev_id >= comm_states.size()) {
+        return nullptr;
+    }
+    rpc_comm_state & state = comm_states[dev_id].added_to < 0 ? comm_states[dev_id] : comm_states[comm_states[dev_id].added_to];
+    return state.allreduce_fn != nullptr ? &state : nullptr;
+}
+
+bool rpc_server::comm_add_tensor(rpc_comm_state & state, uint32_t dev_id, const ggml_tensor * tensor, std::vector<ggml_tensor *> & tensors, bool & ok) {
+    const size_t n = state.hub_tensors.size();
+    // the client sends them in the order in which it added the devices
+    ok = state.hub_devices[n] == dev_id && (n == 0 || ggml_nelements(tensor) == ggml_nelements(&state.hub_tensors[0]));
+    if (!ok) {
+        LOG_ERROR("[%s] unexpected tensor %s of device %u\n", __func__, tensor->name, dev_id);
+        return false;
+    }
+    state.hub_tensors.push_back(*tensor); // the request's context is reset before the next one comes
+    if (state.hub_tensors.size() < state.hub_devices.size()) {
+        return false;
+    }
+    for (ggml_tensor & t : state.hub_tensors) {
+        tensors.push_back(&t);
+    }
+    return true;
+}
+
+bool rpc_server::comm_add_device(const rpc_msg_comm_add_device_req & request) {
+    if (request.device >= backends.size() || request.added >= backends.size() || request.device == request.added) {
+        return false;
+    }
+    rpc_comm_state & state = comm_states[request.device];
+    rpc_comm_state & added = comm_states[request.added];
+    // each device has one communicator
+    if (state.allreduce_fn != nullptr || state.added_to >= 0 ||
+        added.allreduce_fn != nullptr || added.added_to >= 0 || !added.hub_devices.empty()) {
+        LOG_ERROR("[%s] device %u or %u already has a communicator\n", __func__, request.device, request.added);
+        return false;
+    }
+    if (state.hub_devices.empty()) {
+        state.hub_devices.push_back(request.device);
+    }
+    state.hub_devices.push_back(request.added);
+    added.added_to = request.device;
+    return true;
+}
+
 void rpc_server::comm_free_device(uint32_t dev_id) {
     rpc_comm_state & state = comm_states[dev_id];
+    for (size_t i = 1; i < state.hub_devices.size(); i++) {
+        comm_states[state.hub_devices[i]].added_to = -1;
+    }
     if (state.backend_comm_ctx != nullptr) {
         auto comm_free = (ggml_backend_comm_free_t) ggml_backend_reg_get_proc_address(
             ggml_backend_dev_backend_reg(ggml_backend_get_device(backends[dev_id])), "ggml_backend_comm_free");
@@ -3299,6 +3372,16 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
     if (state.allreduce_fn != nullptr) {
         response.ok = 1;
         return true;
+    }
+    if (state.added_to >= 0) {
+        return true;
+    }
+    if (state.hub_devices.empty()) {
+        state.hub_devices.push_back(dev_id);
+    }
+    state.hub_backends.clear();
+    for (uint32_t id : state.hub_devices) {
+        state.hub_backends.push_back(backends[id]);
     }
 
     // Joining a communicator blocks until every rank arrives, so drain outstanding work first.
@@ -3351,7 +3434,7 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
     // backend provides a communicator, and all ranks use it only if every rank can.
     uint8_t self_can_use_backend_comm = !no_backend_communicator && init_rank != nullptr && allreduce_fn != nullptr ? RPC_COMM_CAN_USE_BACKEND : 0;
     if (request.world == 2) {
-        state.hub = rpc_hub::create(&backends[dev_id], 1);
+        state.hub = rpc_hub::create(state.hub_backends.data(), state.hub_backends.size());
         self_can_use_backend_comm |= state.hub != nullptr ? RPC_COMM_CAN_USE_HUB | RPC_COMM_CAN_BEGIN : 0;
     }
     std::vector<uint8_t> all_can_use_backend_comm(request.world);
@@ -3384,9 +3467,9 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
         return true;
     }
 
-    // No backend communicator, so fall back to the pairwise exchange, which only covers two ranks.
-    if (request.world != 2) {
-        LOG_ERROR("[%s] world size %u requires a backend communicator\n", __func__, request.world);
+    // No backend communicator, so fall back to the pairwise exchange, which only covers two ranks of one device.
+    if (request.world != 2 || (!use_hub && state.hub_backends.size() > 1)) {
+        LOG_ERROR("[%s] world size %u with %zu devices requires a backend communicator\n", __func__, request.world, state.hub_backends.size());
         state.peers.clear();
         return true;
     }
@@ -3394,7 +3477,7 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
     if (use_hub) {
         state.hub->start(state.peers[0], true, (rpc_hub::wire_t) ((all_can_use_backend_comm[1] >> RPC_COMM_WIRE_SHIFT) & rpc_hub::WIRE_Q8_ALL));
         state.allreduce_fn = comm_allreduce_hub;
-        LOG_INFO("[%s] device %u using a hub, rank %u\n", __func__, dev_id, request.rank);
+        LOG_INFO("[%s] device %u and %zu more using a hub, rank %u\n", __func__, dev_id, state.hub_backends.size() - 1, request.rank);
         response.ok = 1;
         return true;
     }
@@ -3405,14 +3488,12 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
 }
 
 bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
-    if (request.device >= backends.size()) {
-        return false;
-    }
-    rpc_comm_state & state = comm_states[request.device];
-    if (state.allreduce_fn == nullptr) {
+    rpc_comm_state * comm = get_comm(request.device);
+    if (comm == nullptr) {
         LOG_ERROR("[%s] no communicator for device %u\n", __func__, request.device);
         return false;
     }
+    rpc_comm_state & state = *comm;
 
     ggml_tensor * t_dst = deserialize_tensor(request_ctx(), &request.tensor);
     if (t_dst == nullptr || t_dst->buffer == nullptr) {
@@ -3432,7 +3513,14 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
     // Neither path needs a wait here. The pairwise path waits internally, and the backend orders
     // its reduction after the work that produced the partial sum.
     void * comm_ctx = state.backend_comm_ctx != nullptr ? state.backend_comm_ctx : &state;
-    if (!state.allreduce_fn(comm_ctx, &t_dst)) {
+    std::vector<ggml_tensor *> tensors;
+    bool ok = true;
+    if (!comm_add_tensor(state, request.device, t_dst, tensors, ok)) {
+        return ok;
+    }
+    ok = state.allreduce_fn(comm_ctx, tensors.data());
+    state.hub_tensors.clear();
+    if (!ok) {
         LOG_ERROR("[%s] allreduce failed for tensor %s\n", __func__, t_dst->name);
         return false;
     }
@@ -3440,18 +3528,26 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
 }
 
 bool rpc_server::comm_allreduce_begin(const rpc_msg_comm_allreduce_begin_req & request) {
-    if (request.device >= backends.size() || request.group > 1 || comm_states[request.device].hub == nullptr) {
+    rpc_comm_state * comm = get_comm(request.device);
+    if (comm == nullptr || request.group > 1 || comm->hub == nullptr) {
         LOG_ERROR("[%s] no communicator for device %u\n", __func__, request.device);
         return false;
     }
-    rpc_comm_state & state = comm_states[request.device];
+    rpc_comm_state & state = *comm;
     ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
     if (tensor == nullptr || tensor->buffer == nullptr || tensor->type != GGML_TYPE_F32 || ggml_nelements(tensor) == 0 ||
             !ggml_is_contiguously_allocated(tensor)) {
         LOG_ERROR("[%s] error deserializing tensor\n", __func__);
         return false;
     }
-    if (!state.hub->allreduce_begin(&state.pairwise_backend, &tensor, (int) request.group)) {
+    std::vector<ggml_tensor *> tensors;
+    bool ok = true;
+    if (!comm_add_tensor(state, request.device, tensor, tensors, ok)) {
+        return ok;
+    }
+    ok = state.hub->allreduce_begin(state.hub_backends.data(), tensors.data(), (int) request.group);
+    state.hub_tensors.clear();
+    if (!ok) {
         LOG_ERROR("[%s] allreduce failed for tensor %s\n", __func__, tensor->name);
         return false;
     }
@@ -3626,6 +3722,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 case RPC_CMD_COMM_ALLREDUCE:    ok = rpc_serve<RPC_CMD_COMM_ALLREDUCE>   (sock, server, &rpc_server::comm_allreduce);    break;
                 case RPC_CMD_COMM_ALLREDUCE_BEGIN: ok = rpc_serve<RPC_CMD_COMM_ALLREDUCE_BEGIN>(sock, server, &rpc_server::comm_allreduce_begin); break;
                 case RPC_CMD_COMM_ALLREDUCE_WAIT:  ok = rpc_serve<RPC_CMD_COMM_ALLREDUCE_WAIT> (sock, server, &rpc_server::comm_allreduce_wait);  break;
+                case RPC_CMD_COMM_ADD_DEVICE:   ok = rpc_serve<RPC_CMD_COMM_ADD_DEVICE>  (sock, server, &rpc_server::comm_add_device);   break;
                 case RPC_CMD_COMM_FREE:         ok = rpc_serve<RPC_CMD_COMM_FREE>        (sock, server, &rpc_server::comm_free);
                                                 sock->set_busy_poll(server.has_comm()); break;
                 default:
@@ -3920,25 +4017,25 @@ static ggml_backend_dev_t ggml_backend_rpc_reg_get_device(ggml_backend_reg_t reg
 // Pairwise allreduce between two RPC servers over a direct server-to-server connection.
 // The client only sends fire-and-forget COMM_ALLREDUCE commands; the tensor data is
 // exchanged between the servers and never passes through the client.
-// The client's end of a communicator between a local device and one of a server. The contexts of a process
+// The client's end of a communicator between local devices and those of a server. The contexts of a process
 // share it, as the server has one communicator per device.
 struct rpc_local_comm {
     std::shared_ptr<rpc_dispatcher> dispatcher;
-    uint32_t                        device;
+    std::vector<uint32_t>           devices; // the server's
     bool                            busy_spin = true;
     bool                            can_begin = false; // the server has the commands for it
     std::vector<ggml_backend_dev_t> devs;
     rpc_comm_state                  state;
 
     ~rpc_local_comm() {
-        dispatcher->call<RPC_CMD_COMM_FREE>({ device });
+        dispatcher->call<RPC_CMD_COMM_FREE>({ devices[0] });
         if (busy_spin) {
             dispatcher->busy_spin_release();
         }
     }
 };
 
-static std::shared_ptr<rpc_local_comm> rpc_local_comm_get(const ggml_backend_rpc_context & rpc_ctx, std::vector<ggml_backend_t> & locals) {
+static std::shared_ptr<rpc_local_comm> rpc_local_comm_get(const ggml_backend_rpc_context & rpc_ctx, const std::vector<uint32_t> & devices, std::vector<ggml_backend_t> & locals) {
     static std::mutex mutex;
     static std::map<std::pair<std::string, uint32_t>, std::weak_ptr<rpc_local_comm>> comms;
     std::lock_guard<std::mutex> lock(mutex);
@@ -3947,12 +4044,17 @@ static std::shared_ptr<rpc_local_comm> rpc_local_comm_get(const ggml_backend_rpc
     for (ggml_backend_t backend : locals) {
         devs.push_back(ggml_backend_get_device(backend));
     }
-    auto & entry = comms[{rpc_ctx.endpoint, rpc_ctx.device}];
-    if (auto comm = entry.lock()) {
-        return comm->devs == devs ? comm : nullptr;
+    for (uint32_t device : devices) {
+        if (auto comm = comms[{rpc_ctx.endpoint, device}].lock()) {
+            return comm->devs == devs && comm->devices == devices ? comm : nullptr;
+        }
+    }
+    if (devices.size() > 1 && !rpc_ctx.dispatcher->get_comm_add_device()) {
+        LOG_WARN("%s: %s is too old for direct reductions with more than one of its devices\n", __func__, rpc_ctx.endpoint.c_str());
+        return nullptr;
     }
     auto hub = rpc_hub::create(locals.data(), locals.size());
-    if (hub == nullptr && locals.size() > 1) {
+    if (hub == nullptr && locals.size() + devices.size() > 2) {
         return nullptr;
     }
     std::string host;
@@ -3963,13 +4065,16 @@ static std::shared_ptr<rpc_local_comm> rpc_local_comm_get(const ggml_backend_rpc
 
     auto comm = std::make_shared<rpc_local_comm>();
     comm->dispatcher = rpc_ctx.dispatcher;
-    comm->device     = rpc_ctx.device;
+    comm->devices    = devices;
     comm->devs       = devs;
     comm->dispatcher->busy_spin_acquire();
 
     // the server is rank 0, so only its side needs a reachable port
+    for (size_t i = 1; i < devices.size(); i++) {
+        comm->dispatcher->call_async<RPC_CMD_COMM_ADD_DEVICE>({ devices[0], devices[i] });
+    }
     rpc_msg_comm_init_req request = {};
-    request.device = rpc_ctx.device;
+    request.device = devices[0];
     request.rank   = 0;
     request.world  = 2;
     request.port   = (uint32_t) port + 1000;
@@ -3993,11 +4098,13 @@ static std::shared_ptr<rpc_local_comm> rpc_local_comm_get(const ggml_backend_rpc
         // the commands are far ahead of the devices then, so there is no hurry to send them
         comm->dispatcher->busy_spin_release();
         comm->busy_spin = false;
-    } else if (locals.size() > 1) {
+    } else if (locals.size() + devices.size() > 2) {
         return nullptr;
     }
     LOG_INFO("%s: reducing directly with %s\n", __func__, rpc_ctx.endpoint.c_str());
-    entry = comm;
+    for (uint32_t device : devices) {
+        comms[{rpc_ctx.endpoint, device}] = comm;
+    }
     return comm;
 }
 
@@ -4009,10 +4116,10 @@ struct ggml_backend_rpc_comm_context {
     };
     std::vector<rank_info> ranks;
 
-    // for one local device and one of a server, instead of ranks
+    // for local devices and those of one server, instead of ranks
     std::shared_ptr<rpc_local_comm> local;
     std::vector<ggml_backend_t>     local_backends;
-    size_t                          remote_idx = 0;
+    std::vector<bool>               is_remote; // of each device in the order of the tensors
 };
 
 static void ggml_backend_rpc_comm_free(void * comm_ctx_v) {
@@ -4038,23 +4145,32 @@ static void * ggml_backend_rpc_comm_init(ggml_backend_t * backends, size_t n_bac
         return nullptr;
     }
     std::vector<ggml_backend_t> locals;
-    size_t remote_idx = 0;
+    std::vector<uint32_t> devices; // the server's
+    std::vector<bool>     is_remote;
+    const ggml_backend_rpc_context * server = nullptr;
     for (size_t i = 0; i < n_backends; i++) {
-        if (ggml_backend_is_rpc(backends[i])) {
-            remote_idx = i;
-        } else {
+        is_remote.push_back(ggml_backend_is_rpc(backends[i]));
+        if (!is_remote.back()) {
             locals.push_back(backends[i]);
+            continue;
+        }
+        const auto * rpc_ctx = (const ggml_backend_rpc_context *) backends[i]->context;
+        if (server == nullptr) {
+            server = rpc_ctx;
+        }
+        if (rpc_ctx->endpoint == server->endpoint) {
+            devices.push_back(rpc_ctx->device);
         }
     }
-    if (locals.size() == n_backends - 1) {
-        auto local = rpc_local_comm_get(*(ggml_backend_rpc_context *) backends[remote_idx]->context, locals);
+    if (!locals.empty() && !devices.empty() && locals.size() + devices.size() == n_backends) {
+        auto local = rpc_local_comm_get(*server, devices, locals);
         if (local == nullptr) {
             return nullptr;
         }
         auto * comm_ctx = new ggml_backend_rpc_comm_context;
         comm_ctx->local          = std::move(local);
         comm_ctx->local_backends = std::move(locals);
-        comm_ctx->remote_idx     = remote_idx;
+        comm_ctx->is_remote      = std::move(is_remote);
         return comm_ctx;
     }
     std::vector<ggml_backend_rpc_comm_context::rank_info> ranks;
@@ -4135,7 +4251,7 @@ static bool ggml_backend_rpc_comm_allreduce_tensor(void * comm_ctx_v, ggml_tenso
         return false;
     }
     const bool   has_local = comm_ctx->local != nullptr;
-    const size_t n_ranks   = has_local ? comm_ctx->local_backends.size() + 1 : comm_ctx->ranks.size();
+    const size_t n_ranks   = has_local ? comm_ctx->is_remote.size() : comm_ctx->ranks.size();
     const bool   has_hub   = has_local && comm_ctx->local->state.hub != nullptr;
     const int64_t ne = ggml_nelements(tensors[0]);
     if (ne == 0) {
@@ -4145,7 +4261,7 @@ static bool ggml_backend_rpc_comm_allreduce_tensor(void * comm_ctx_v, ggml_tenso
         if (tensors[i] == nullptr || tensors[i]->type != GGML_TYPE_F32 || ggml_nelements(tensors[i]) != ne ||
                 !ggml_is_contiguously_allocated(tensors[i]) ||
                 tensors[i]->buffer == nullptr ||
-                ggml_backend_buffer_is_rpc(tensors[i]->buffer) == (has_local && i != comm_ctx->remote_idx)) {
+                ggml_backend_buffer_is_rpc(tensors[i]->buffer) != (!has_local || comm_ctx->is_remote[i])) {
             return false;
         }
         // a rank with a disabled node has garbage in its partial and must contribute zeros,
@@ -4157,11 +4273,16 @@ static bool ggml_backend_rpc_comm_allreduce_tensor(void * comm_ctx_v, ggml_tenso
     if (has_local) {
         rpc_local_comm & comm = *comm_ctx->local;
         ggml_backend_t local_backend = comm_ctx->local_backends[0];
-        comm.dispatcher->call_async<RPC_CMD_COMM_ALLREDUCE>({ comm.device, serialize_tensor(tensors[comm_ctx->remote_idx]) });
+        std::vector<ggml_tensor *> locals;
+        for (size_t i = 0, i_remote = 0; i < n_ranks; i++) {
+            if (comm_ctx->is_remote[i]) {
+                comm.dispatcher->call_async<RPC_CMD_COMM_ALLREDUCE>({ comm.devices[i_remote++], serialize_tensor(tensors[i]) });
+            } else {
+                locals.push_back(tensors[i]);
+            }
+        }
         // the server is already waiting in its part, so there is no way back from here
         if (has_hub) {
-            std::vector<ggml_tensor *> locals(tensors, tensors + n_ranks);
-            locals.erase(locals.begin() + comm_ctx->remote_idx);
             RPC_STATUS_ASSERT(comm.state.hub->allreduce(comm_ctx->local_backends.data(), locals.data()));
             return true;
         }
@@ -4172,7 +4293,7 @@ static bool ggml_backend_rpc_comm_allreduce_tensor(void * comm_ctx_v, ggml_tenso
             }
             comm.state.pairwise_backend = local_backend;
         }
-        RPC_STATUS_ASSERT(comm_allreduce_pairwise(&comm.state, &tensors[1 - comm_ctx->remote_idx]));
+        RPC_STATUS_ASSERT(comm_allreduce_pairwise(&comm.state, locals.data()));
         return true;
     }
     for (size_t i = 0; i < n_ranks; i++) {
@@ -4188,14 +4309,14 @@ static bool ggml_backend_rpc_comm_allreduce_tensor_begin(void * comm_ctx_v, ggml
         return false;
     }
     rpc_local_comm & comm    = *comm_ctx->local;
-    const size_t     n_ranks = comm_ctx->local_backends.size() + 1;
+    const size_t     n_ranks = comm_ctx->is_remote.size();
     const int64_t    ne      = ggml_nelements(tensors[0]);
     if (ne == 0 || !comm.state.hub->allreduce_fits(ne)) {
         return false;
     }
     std::vector<ggml_tensor *> locals;
     for (size_t i = 0; i < n_ranks; i++) {
-        const bool remote = i == comm_ctx->remote_idx;
+        const bool remote = comm_ctx->is_remote[i];
         if (tensors[i] == nullptr || tensors[i]->type != GGML_TYPE_F32 || ggml_nelements(tensors[i]) != ne ||
                 !ggml_is_contiguously_allocated(tensors[i]) || tensors[i]->buffer == nullptr ||
                 ggml_backend_buffer_is_rpc(tensors[i]->buffer) != remote) {
@@ -4208,7 +4329,11 @@ static bool ggml_backend_rpc_comm_allreduce_tensor_begin(void * comm_ctx_v, ggml
     if (probe) {
         return true;
     }
-    comm.dispatcher->call_async<RPC_CMD_COMM_ALLREDUCE_BEGIN>({ comm.device, (uint32_t) group, serialize_tensor(tensors[comm_ctx->remote_idx]) });
+    for (size_t i = 0, i_remote = 0; i < n_ranks; i++) {
+        if (comm_ctx->is_remote[i]) {
+            comm.dispatcher->call_async<RPC_CMD_COMM_ALLREDUCE_BEGIN>({ comm.devices[i_remote++], (uint32_t) group, serialize_tensor(tensors[i]) });
+        }
+    }
     // the server has begun its part, so there is no way back from here
     RPC_STATUS_ASSERT(comm.state.hub->allreduce_begin(comm_ctx->local_backends.data(), locals.data(), group));
     return true;
@@ -4221,7 +4346,7 @@ static void ggml_backend_rpc_comm_allreduce_tensor_wait(void * comm_ctx_v, int g
         return;
     }
     rpc_local_comm & comm = *comm_ctx->local;
-    comm.dispatcher->call_async<RPC_CMD_COMM_ALLREDUCE_WAIT>({ comm.device, (uint32_t) group });
+    comm.dispatcher->call_async<RPC_CMD_COMM_ALLREDUCE_WAIT>({ comm.devices[0], (uint32_t) group });
     comm.state.hub->allreduce_wait(group);
 }
 
