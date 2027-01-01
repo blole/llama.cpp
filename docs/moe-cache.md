@@ -24,7 +24,7 @@ When the GPUs cannot look up the cache themselves, because the host reads expert
 
 ## GPUs behind a slow link
 
-With `--split-mode tensor`, a GPU of an RPC server gets its slice of every missing expert over the network, which takes longer than computing it. `--moe-resident-mib N0,N1,...` lets such GPUs keep whole experts instead, each expert on one of them, for as long as the model is loaded. They have no part of the other experts, so none is ever copied to them. The GPUs with 0 share the other experts as above, and the cache (`--moe-cache-mib`) then only holds experts that no GPU keeps. The results are added up by the sum over the GPUs that ends a MoE layer anyway.
+With `--split-mode tensor`, a GPU of an RPC server gets its slice of every missing expert over the network, which takes longer than computing it. `--moe-resident-mib N0,N1,...` lets such GPUs keep whole experts instead, each expert on one of them, for as long as the model is loaded. They have no part of the other experts, so none is ever copied to them. The GPUs with 0 share the other experts as above, and the cache (`--moe-cache-mib`) then only holds experts that no GPU keeps. The results are added up by the sum over the GPUs that ends a MoE layer anyway. Large batches upload the other experts to the GPUs with 0 only, and are computed on the GPUs; without `--moe-resident-mib`, a tensor split with a GPU of an RPC server computes them on the CPU.
 
 ```bash
 # the first two GPUs are local, the other two are on a server: each keeps 5 GiB of experts

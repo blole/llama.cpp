@@ -2989,8 +2989,10 @@ struct llama_moe_cache::impl {
     }
 
     // device dev offloads the MUL_MAT_ID of n_tokens tokens from the host experts
-    static bool offloads(ggml_backend_dev_t dev, int64_t n_expert_used, int64_t n_tokens) {
+    // w is one of them: with a tensor split, only the devices with a part of it decide
+    static bool offloads(ggml_backend_dev_t dev, int64_t n_expert_used, int64_t n_tokens, const ggml_tensor * w = nullptr) {
         ggml_tensor probe = {};
+        probe.src[0] = const_cast<ggml_tensor *>(w);
         probe.op    = GGML_OP_MUL_MAT_ID;
         probe.type  = GGML_TYPE_F32;
         probe.ne[0] = 1;
@@ -3002,8 +3004,10 @@ struct llama_moe_cache::impl {
 
     // a device offloads the MUL_MAT_ID of n_tokens tokens from the host experts
     bool offloads(int64_t n_tokens) const {
+        const auto it = std::find_if(layers.begin(), layers.end(), [](const layer & l) { return !l.experts.empty(); });
+        const ggml_tensor * w = it == layers.end() ? nullptr : it->experts[0];
         return std::any_of(devices.begin(), devices.end(), [&](const device & d) {
-            return offloads(ggml_backend_get_device(d.backend), n_expert_used, n_tokens);
+            return offloads(ggml_backend_get_device(d.backend), n_expert_used, n_tokens, w);
         });
     }
 

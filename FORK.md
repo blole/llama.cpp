@@ -16,6 +16,7 @@ Its history is never rewritten.
 | A CPU thread per card to launch its work in split mode tensor | [38](https://github.com/blole/llama.cpp/pull/38) | not offered | `GGML_META_SUBMIT_THREADS=1`; local cards only |
 | Missing experts on the CPU beside the cards in split mode tensor | [30](https://github.com/blole/llama.cpp/pull/30) | not offered | `--moe-cache-cpu-share`, `--split-mode tensor` |
 | Cards behind a network keep whole experts in split mode tensor, so none is copied to them | [86](https://github.com/blole/llama.cpp/pull/86) | not offered | `--moe-resident-mib`, `--moe-resident-trace` |
+| Split mode tensor: the cards compute the experts of long prompts too when some are behind a network, and only those with a part of them get them | [93](https://github.com/blole/llama.cpp/pull/93) | not offered | always on |
 | Split mode tensor: the host looks up the MoE cache while the cards run, when it reads experts from the disk or some cards keep whole ones | [88](https://github.com/blole/llama.cpp/pull/88) | not offered | `--moe-cache-host-mib` with `--split-mode tensor` and a physical batch of up to 8 (`-ub 8`); NVIDIA cards, off with `LLAMA_MOE_CACHE_IN_GRAPH=0` |
 | OpenTelemetry traces in llama-server | [4](https://github.com/blole/llama.cpp/pull/4) | not offered | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` |
 | Buffer type in the RPC `supports_op` cache key | [5](https://github.com/blole/llama.cpp/pull/5) | ours, open: [35679](https://github.com/ggml-org/llama.cpp/pull/35679) | always on |
