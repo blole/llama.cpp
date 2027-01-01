@@ -495,8 +495,9 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
 static __global__ void cache_fill(
-        const int32_t * fills_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size, const int64_t host_stride) {
+        const int32_t * fills_ptr, const int64_t * addr_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size, const int64_t host_stride) {
     const int32_t * GGML_CUDA_RESTRICT fills = fills_ptr;
+    const int64_t * GGML_CUDA_RESTRICT addr  = addr_ptr;
     const char    * GGML_CUDA_RESTRICT host  = host_ptr;
     char          * GGML_CUDA_RESTRICT dst   = dst_ptr;
 
@@ -511,7 +512,7 @@ static __global__ void cache_fill(
         if (src_row < 0) {
             continue;
         }
-        const char * s = host + src_row*host_stride;
+        const char * s = host + (addr != nullptr ? addr[k] : src_row*host_stride);
         char       * d = dst  + fills[k]*row_size;
 
         int64_t n_vec = 0;
@@ -546,9 +547,10 @@ static __global__ void cache_fill(
 // the blocks at both ends of a line can have other bytes, T is the largest type that all the lines are aligned to
 template <typename T>
 static __global__ void cache_fill_lines(
-        const int32_t * fills_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size, const int64_t host_stride,
+        const int32_t * fills_ptr, const int64_t * addr_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size, const int64_t host_stride,
         const int64_t n_line, const int64_t line_size, const int64_t host_pitch) {
     const int32_t * GGML_CUDA_RESTRICT fills = fills_ptr;
+    const int64_t * GGML_CUDA_RESTRICT addr  = addr_ptr;
     const char    * GGML_CUDA_RESTRICT host  = host_ptr;
     char          * GGML_CUDA_RESTRICT dst   = dst_ptr;
 
@@ -569,7 +571,7 @@ static __global__ void cache_fill_lines(
         if (src_row < 0) {
             continue;
         }
-        const char * s = host + src_row*host_stride;
+        const char * s = host + (addr != nullptr ? addr[k] : src_row*host_stride);
         char       * d = dst  + fills[k]*row_size;
 
         // several loads in flight
@@ -613,6 +615,9 @@ static __global__ void cache_fill_lines(
 // params: address of the host memory (int64), dim
 //         for rows that are slices of the rows in host memory (set by the meta backend): the bytes between two rows there (0: the size of a row),
 //         and if the slice is not contiguous, the bytes between two lines there, a line is a slice of dimension 1 of the tensor (0: contiguous)
+//         if not 0, the row of fills from which on it has n addresses of the rows in host memory (int64), to which that of the host memory
+//         is added: the rows are not next to each other, and the row of the host memory above only tells if there is a copy
+//         if not 0, the number of lines of a row, if they are longer than a slice of dimension 1
 // the result is fills, in place: a node that reads the copied rows takes their rows from the result, so that it follows the copy
 static const char * ggml_cuda_internal_cache_fill_host(const ggml_tensor * op) {
     int64_t addr;
@@ -635,14 +640,15 @@ static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
     const ggml_tensor * rows  = op->src[1];
     const int32_t       dim   = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
 
-    if (fills == nullptr || fills->type != GGML_TYPE_I32 || !ggml_is_contiguous(fills) || fills->ne[1] < 2 ||
+    if (fills == nullptr || fills->type != GGML_TYPE_I32 || !ggml_is_contiguous(fills) || fills->ne[1] < 2 || fills->ne[1] < op->op_params[GGML_INTERNAL_OP_PARAMS + 5] + 2 ||
             rows == nullptr || dim < 0 || dim >= GGML_MAX_DIMS || !ggml_is_contiguous(rows)) {
         return false;
     }
 
     // the device must be able to read the host memory at its host address, a graph that is only measured has none
+    // with addresses of the rows, whoever gives them has to see to that
     const char * host = ggml_cuda_internal_cache_fill_host(op);
-    return host == nullptr || ggml_cuda_internal_host_mapped(host);
+    return host == nullptr || op->op_params[GGML_INTERNAL_OP_PARAMS + 5] != 0 || ggml_cuda_internal_host_mapped(host);
 }
 
 static bool cache_overlap(const ggml_tensor * a, const ggml_tensor * b) {
@@ -693,7 +699,10 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     const ggml_tensor * rows = dst->src[1];
     const int32_t       dim  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
     const char        * host = ggml_cuda_internal_cache_fill_host(dst);
-    GGML_ASSERT(host != nullptr);
+    const int32_t       plane = dst->op_params[GGML_INTERNAL_OP_PARAMS + 5];
+    const int64_t     * addr  = plane == 0 ? nullptr : (const int64_t *) ((const char *) dst->data + plane*dst->nb[1]);
+    GGML_ASSERT(host != nullptr || addr != nullptr);
+    GGML_ASSERT((uintptr_t) addr % sizeof(int64_t) == 0);
 
     // a copy to the rows of an open copy runs after it
     for (const ggml_tensor * open : as.fills) {
@@ -720,17 +729,18 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     const int64_t   host_stride = dst->op_params[GGML_INTERNAL_OP_PARAMS + 3] != 0 ? dst->op_params[GGML_INTERNAL_OP_PARAMS + 3] : row_size;
     const int64_t   host_pitch  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 4];
     if (host_pitch == 0) {
-        ggml_cuda_kernel_launch(cache_fill, launch_params, fills, host, out, n, row_size, host_stride);
+        ggml_cuda_kernel_launch(cache_fill, launch_params, fills, addr, host, out, n, row_size, host_stride);
         return;
     }
 
     GGML_ASSERT(dim == 2);
-    const int64_t   n_line    = rows->ne[1];
-    const int64_t   line_size = rows->nb[1];
+    const int64_t   n_line    = dst->op_params[GGML_INTERNAL_OP_PARAMS + 6] != 0 ? dst->op_params[GGML_INTERNAL_OP_PARAMS + 6] : rows->ne[1];
+    const int64_t   line_size = row_size/n_line;
+    // an address of a row is as aligned as the size of a row in host memory
     const uintptr_t align     = (uintptr_t) host | (uintptr_t) out | row_size | host_stride | host_pitch | line_size;
     auto launch = [&](auto type) {
         using T = decltype(type);
-        ggml_cuda_kernel_launch(cache_fill_lines<T>, launch_params, fills, host, out, n, row_size, host_stride, n_line, line_size, host_pitch);
+        ggml_cuda_kernel_launch(cache_fill_lines<T>, launch_params, fills, addr, host, out, n, row_size, host_stride, n_line, line_size, host_pitch);
     };
     if (align % 16 == 0) {
         launch(int4{});
@@ -1005,6 +1015,49 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
     }
 #endif // CUDART_VERSION >= 13040
     CUDA_CHECK(cudaLaunchHostFunc(side, host_call_gate, req));
+}
+
+// ggml_internal_host_lookup: a function of the host computes a small tensor from another one, in the order of the graph
+// args: x, of any type, then tensors that are not read: with a tensor split, the devices that have no part of one of them leave out the op
+// params: address of the host memory (int64), of the function void (*)(void *) (int64) and of its argument (int64)
+// the host memory gets x, then the function is called on a thread of the CUDA runtime, and has to leave the result there,
+// behind x padded to 64 bytes. It must not call CUDA
+static __global__ void host_lookup_copy(const int32_t * src_ptr, int32_t * dst_ptr, const int n) {
+    const int32_t * GGML_CUDA_RESTRICT src = src_ptr;
+    int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+
+    // the host reads the memory after the kernel
+    __threadfence_system();
+}
+
+static bool ggml_cuda_internal_host_lookup_supported(const ggml_tensor * op) {
+    const ggml_tensor * x = op->src[0];
+    if (x == nullptr || !ggml_is_contiguous(x) || ggml_nbytes(x) % sizeof(int32_t) != 0 || ggml_nbytes(op) % sizeof(int32_t) != 0) {
+        return false;
+    }
+
+    // a graph that is only measured has no host memory
+    const void * host = ggml_cuda_internal_address(op, 0);
+    return host == nullptr || ((uintptr_t) host % 64 == 0 && ggml_cuda_internal_host_mapped(host) && ggml_cuda_internal_address(op, 1) != nullptr);
+}
+
+static void ggml_cuda_internal_host_lookup(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * x = dst->src[0];
+    char * host = (char *) ggml_cuda_internal_address(dst, 0);
+    GGML_ASSERT(host != nullptr);
+
+    // plain launches: none of the kernels may start before the one before it, or the function, is done
+    host_lookup_copy<<<1, CUDA_CACHE_BLOCK_SIZE, 0, ctx.stream()>>>((const int32_t *) x->data, (int32_t *) host, (int) (ggml_nbytes(x)/sizeof(int32_t)));
+    CUDA_CHECK(cudaGetLastError());
+
+    CUDA_CHECK(cudaLaunchHostFunc(ctx.stream(), (cudaHostFn_t) ggml_cuda_internal_address(dst, 1), ggml_cuda_internal_address(dst, 2)));
+
+    host_lookup_copy<<<1, CUDA_CACHE_BLOCK_SIZE, 0, ctx.stream()>>>((const int32_t *) (host + GGML_PAD(ggml_nbytes(x), 64)), (int32_t *) dst->data, (int) (ggml_nbytes(dst)/sizeof(int32_t)));
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // grid: [rows, chunks of a row]
@@ -1300,7 +1353,8 @@ void ggml_cuda_internal_async_reorder(ggml_cgraph * cgraph) {
             if (is_async_op(cand, "ggml_internal_cache_assign") ||
                 cache_is_fill(cand) ||
                 is_async_op(cand, "ggml_internal_cache_book") ||
-                is_async_op(cand, "ggml_internal_host_call")) {
+                is_async_op(cand, "ggml_internal_host_call") ||
+                is_async_op(cand, "ggml_internal_host_lookup")) {
                 break;
             }
 
@@ -1444,6 +1498,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
     { "ggml_internal_host_call",    ggml_cuda_internal_host_call_supported,    ggml_cuda_internal_host_call    },
+    { "ggml_internal_host_lookup",  ggml_cuda_internal_host_lookup_supported,  ggml_cuda_internal_host_lookup  },
     { "ggml_internal_host_add",     ggml_cuda_internal_host_add_supported,     ggml_cuda_internal_host_add     },
 #endif
 };

@@ -1165,7 +1165,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f,
         const size_t moe_cache_host_size = 0, const size_t moe_resident_size = 0, const char * moe_resident_trace = nullptr) {
     // a host tier is not used for experts in pinned memory, where a model that is not mapped has its host experts
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, moe_cache_host_size > 0, moe_resident_size, moe_resident_trace);
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, moe_cache_host_size > 0 && moe_resident_size == 0, moe_resident_size, moe_resident_trace);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -1760,6 +1760,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                     dev_configs.emplace_back(devices_meta, "MoE cache, tensor split, non-host", LLAMA_SPLIT_MODE_TENSOR, non_host_experts_overrides, 1536*1024);
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                    dev_configs.emplace_back(devices_meta, "MoE cache, tensor split, host tier", LLAMA_SPLIT_MODE_TENSOR, host_experts_overrides, 1536*1024, 0.0f, 1792*1024);
+                    max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                     dev_configs.emplace_back(devices_meta, "MoE cache, tensor split, CPU share", LLAMA_SPLIT_MODE_TENSOR, host_experts_overrides, 2304*1024, 0.5f);
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
 #ifndef _WIN32
@@ -1768,6 +1770,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     dev_configs.back().moe_resident_size = 900*1024;
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                     dev_configs.emplace_back(devices_meta, "Resident experts, MoE cache", LLAMA_SPLIT_MODE_TENSOR, host_experts_overrides, 1536*1024);
+                    dev_configs.back().moe_resident_size = 900*1024;
+                    max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                    dev_configs.emplace_back(devices_meta, "Resident experts, MoE cache, host tier", LLAMA_SPLIT_MODE_TENSOR, host_experts_overrides, 1536*1024, 0.0f, 1792*1024);
                     dev_configs.back().moe_resident_size = 900*1024;
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
 #endif
@@ -1895,7 +1900,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             status_nmse = "\033[1;31mFAIL\033[0m";
                         }
                         // the host tier served the misses: every expert that was uploaded went through it
-                        if (dc.moe_cache_host_size > 0) {
+                        if (dc.moe_cache_host_size > 0 && moe_resident_size == 0) {
                             const auto info = llama_test_get_moe_cache_host_info(model_and_ctx_dev.second.get());
                             if (info.n_slots == 0 || info.misses == 0 || info.hits + info.misses + info.fallback != info.device_misses) {
                                 test_ok = false;
@@ -1904,6 +1909,13 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             }
                         }
 
+                        // the GPU that no expert is for good on reads the missing ones from the tier within the graph
+                        if (dc.moe_cache_host_size > 0 && moe_resident_size > 0 && ggml_backend_dev_host_buffer_type(dc.devs[0]) != nullptr &&
+                                llama_test_get_moe_cache_host_info(model_and_ctx_dev.second.get()).n_graph_lookups == 0) {
+                            test_ok = false;
+                            status_nmse = "\033[1;31mFAIL\033[0m";
+                            snprintf(nmse_str, sizeof(nmse_str), "(split)");
+                        }
                         if (moe_resident_size > 0 && llama_test_get_moe_resident_count(model_and_ctx_dev.first.get()) == 0) {
                             test_ok = false;
                             status_nmse = "\033[1;31mFAIL\033[0m";
