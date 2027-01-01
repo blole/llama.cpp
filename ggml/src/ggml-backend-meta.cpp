@@ -2496,6 +2496,7 @@ struct ggml_backend_meta_context {
     std::vector<std::unique_ptr<held_plan>> split_plans;
 
     tensor_uses    held_uses;
+    uint64_t       pair_uid = 0; // the second graph that leapfrog_lag is for, 0 if the first one changed
     std::string                       name;
     std::vector<backend_config>       backend_configs;
     std::vector<subgraph_sync_config> subgraph_sync;
@@ -3911,39 +3912,50 @@ static int ggml_backend_meta_get_leapfrog_lag(
 static enum ggml_status ggml_backend_meta_leapfrog_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
 
-    ggml_status status = ggml_backend_meta_graph_compute_impl(backend, cgraph, GGML_BACKEND_META_BUILD);
-    if (status != GGML_STATUS_SUCCESS) {
-        return status;
-    }
+    ggml_status status = GGML_STATUS_SUCCESS;
+    int         lag    = backend_ctx->leapfrog_lag;
 
-    // with more than this there is little left to do at the same time
-    const int max_lag = 4;
-    int lag = ggml_backend_meta_get_leapfrog_lag(backend_ctx->held_uses, ggml_backend_meta_get_tensor_uses(backend_ctx, cgraph));
-    if (lag > max_lag) {
-        lag = -1;
-    }
-    for (const auto * syncs : { &backend_ctx->held.subgraph_sync, &backend_ctx->subgraph_sync }) {
-        const int group = syncs == &backend_ctx->subgraph_sync;
-        for (const auto & sync : *syncs) {
-            if (lag < 0 || sync.type == ggml_backend_meta_context::SYNC_NONE) {
-                continue;
-            }
-            // a shared tensor is only up to date once it is reduced, which the lag does not know about
-            const ggml_tensor * node = sync.nodes[0];
-            if (sync.type != ggml_backend_meta_context::SYNC_ALLREDUCE || (node->view_src != nullptr && node->view_src->op == GGML_OP_NONE) ||
-                    !backend_ctx->comm_allreduce_begin(backend_ctx->comm_ctx, const_cast<ggml_tensor **>(sync.nodes.data()), group, /*probe =*/ true)) {
-                lag = -1;
+    backend_ctx->select_split_plan(cgraph->uid);
+    if (cgraph->uid == 0 || cgraph->uid != backend_ctx->uid || cgraph->uid != backend_ctx->pair_uid) {
+        status = ggml_backend_meta_graph_compute_impl(backend, cgraph, GGML_BACKEND_META_BUILD);
+        if (status != GGML_STATUS_SUCCESS) {
+            return status;
+        }
+        // this build leaves the tensors of the first graph in place, so that one can be used again until another graph is allocated
+        for (auto & [epoch, value] : backend_ctx->held.epochs) {
+            value = *epoch;
+        }
+
+        // with more than this there is little left to do at the same time
+        const int max_lag = 4;
+        lag = ggml_backend_meta_get_leapfrog_lag(backend_ctx->held_uses, ggml_backend_meta_get_tensor_uses(backend_ctx, cgraph));
+        if (lag > max_lag) {
+            lag = -1;
+        }
+        for (const auto * syncs : { &backend_ctx->held.subgraph_sync, &backend_ctx->subgraph_sync }) {
+            const int group = syncs == &backend_ctx->subgraph_sync;
+            for (const auto & sync : *syncs) {
+                if (lag < 0 || sync.type == ggml_backend_meta_context::SYNC_NONE) {
+                    continue;
+                }
+                // a shared tensor is only up to date once it is reduced, which the lag does not know about
+                const ggml_tensor * node = sync.nodes[0];
+                if (sync.type != ggml_backend_meta_context::SYNC_ALLREDUCE || (node->view_src != nullptr && node->view_src->op == GGML_OP_NONE) ||
+                        !backend_ctx->comm_allreduce_begin(backend_ctx->comm_ctx, const_cast<ggml_tensor **>(sync.nodes.data()), group, /*probe =*/ true)) {
+                    lag = -1;
+                }
             }
         }
-    }
-    if (lag != backend_ctx->leapfrog_lag) {
-        backend_ctx->leapfrog_lag = lag;
-        if (lag < 0) {
-            GGML_LOG_INFO("%s: these graphs can't take turns, they run one after the other\n", __func__);
-        } else {
-            GGML_LOG_INFO("%s: two graphs of %zu and %zu parts take turns, the second one %d parts behind\n",
-                __func__, backend_ctx->held.n_subgraphs, backend_ctx->n_subgraphs, lag);
+        if (lag != backend_ctx->leapfrog_lag) {
+            backend_ctx->leapfrog_lag = lag;
+            if (lag < 0) {
+                GGML_LOG_INFO("%s: these graphs can't take turns, they run one after the other\n", __func__);
+            } else {
+                GGML_LOG_INFO("%s: two graphs of %zu and %zu parts take turns, the second one %d parts behind\n",
+                    __func__, backend_ctx->held.n_subgraphs, backend_ctx->n_subgraphs, lag);
+            }
         }
+        backend_ctx->pair_uid = cgraph->uid;
     }
     if (lag < 0) {
         status = ggml_backend_meta_leapfrog_submit_held(backend);
@@ -3998,6 +4010,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         case ggml_backend_meta_context::LEAPFROG_OFF:
             break;
         case ggml_backend_meta_context::LEAPFROG_FIRST: {
+            if (cgraph->uid != 0 && cgraph->uid == backend_ctx->held.uid && ggml_backend_meta_context::is_current(backend_ctx->held.epochs)) {
+                backend_ctx->leapfrog = ggml_backend_meta_context::LEAPFROG_HELD;
+                return GGML_STATUS_SUCCESS;
+            }
+            backend_ctx->pair_uid = 0;
             backend_ctx->swap_held();
             const ggml_status status = ggml_backend_meta_graph_compute_impl(backend, cgraph, GGML_BACKEND_META_BUILD);
             backend_ctx->held_uses = ggml_backend_meta_get_tensor_uses(backend_ctx, cgraph);
@@ -4029,10 +4046,11 @@ bool ggml_backend_meta_leapfrog_begin(ggml_backend_t meta_backend) {
     return true;
 }
 
-void ggml_backend_meta_leapfrog_next(ggml_backend_t meta_backend) {
+bool ggml_backend_meta_leapfrog_next(ggml_backend_t meta_backend) {
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) meta_backend->context;
     backend_ctx->leapfrog = backend_ctx->leapfrog == ggml_backend_meta_context::LEAPFROG_HELD ?
         ggml_backend_meta_context::LEAPFROG_SECOND : ggml_backend_meta_context::LEAPFROG_OFF;
+    return backend_ctx->leapfrog == ggml_backend_meta_context::LEAPFROG_SECOND;
 }
 
 enum ggml_status ggml_backend_meta_leapfrog_end(ggml_backend_t meta_backend) {

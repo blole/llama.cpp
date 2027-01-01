@@ -1220,7 +1220,8 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
-    gf_res_prev_active = nullptr;
+    gf_res_prev_active     = nullptr;
+    gf_res_leapfrog_active = nullptr;
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -1444,8 +1445,14 @@ void llama_context::sched_reserve() {
 void llama_context::leapfrog_reserve(size_t max_nodes, const llama_memory_context_i * mctx) {
     leapfrog = nullptr;
 
-    const char * env = getenv("LLAMA_LEAPFROG");
-    if (env == nullptr || atoi(env) == 0 || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR || model.no_alloc() ||
+    const auto is_on = [](const char * name) {
+        const char * env = getenv(name);
+        return env != nullptr && atoi(env) != 0;
+    };
+    leapfrog_prompts = is_on("LLAMA_LEAPFROG");
+    leapfrog_chats   = is_on("LLAMA_LEAPFROG_CHATS");
+
+    if ((!leapfrog_prompts && !leapfrog_chats) || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR || model.no_alloc() ||
             !memory || moe_cache || sched_child || cparams.training || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
         return;
     }
@@ -1477,20 +1484,20 @@ void llama_context::leapfrog_reserve(size_t max_nodes, const llama_memory_contex
     leapfrog_swap();
 
     if (!ok) {
-        LLAMA_LOG_WARN("%s: no memory for a second ubatch, reading one at a time\n", __func__);
+        LLAMA_LOG_WARN("%s: no memory for a second ubatch, computing one at a time\n", __func__);
         sched_leapfrog.reset();
         return;
     }
     leapfrog = backend_meta;
-    LLAMA_LOG_INFO("%s: reading two ubatches at once, %s compute buffer size = %8.2f MiB\n", __func__,
+    LLAMA_LOG_INFO("%s: two ubatches at once for%s%s, %s compute buffer size = %8.2f MiB\n", __func__,
+            leapfrog_prompts ? " prompts" : "", leapfrog_chats ? " chats" : "",
             ggml_backend_name(backend_meta), ggml_backend_sched_get_buffer_size(sched_leapfrog.get(), backend_meta)/1024.0/1024.0);
 }
 
 void llama_context::leapfrog_swap() {
-    std::swap(sched,       sched_leapfrog);
-    std::swap(gf_res_prev, gf_res_leapfrog);
-    // the meta backend frees the tensors of the graphs before the last one, so neither of a pair is reused
-    gf_res_prev_active = nullptr;
+    std::swap(sched,              sched_leapfrog);
+    std::swap(gf_res_prev,        gf_res_leapfrog);
+    std::swap(gf_res_prev_active, gf_res_leapfrog_active);
 }
 
 void llama_context::synchronize() {
@@ -1601,7 +1608,8 @@ bool llama_context::memory_update(bool optimize) {
         for (auto & res : gf_res_prev) {
             res->reset();
         }
-        gf_res_prev_active = nullptr;
+        gf_res_prev_active     = nullptr;
+        gf_res_leapfrog_active = nullptr;
 
         // the memory update graphs use the compute buffer without the MoE cache banks
         if (moe_cache) {
@@ -2456,6 +2464,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         n_reused++;
     } else {
         gf_res_prev_active = nullptr;
+
+        // the meta backend only has the tensors of the last two graphs that were allocated
+        if (gf_res_leapfrog_active) {
+            gf_res_leapfrog_active = nullptr;
+            // if that is the first one of this pair, it has to run before its tensors are gone
+            if (leapfrog_second) {
+                leapfrog_reusable = false;
+                ret = ggml_backend_meta_leapfrog_end(leapfrog);
+                if (ret != GGML_STATUS_SUCCESS) {
+                    return nullptr;
+                }
+            }
+        }
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
@@ -3176,6 +3197,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     sched_reserve();
 
+    // everything that is read from an ubatch besides its logits is read before the next one starts
+    const bool can_leapfrog = leapfrog != nullptr && cparams.cb_eval == nullptr &&
+        !cparams.embeddings && !cparams.embeddings_nextn && !layer_inp_dev && !has_embd_row && !has_state_row && n_dfly == 0 && !has_samplers &&
+        std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; });
+    // a prompt with fewer tokens than this is not worth it, and a batch with fewer than two of these is taken for chats that are written
+    const uint32_t n_leapfrog_min = 32;
+
+    uint32_t n_ubatch = cparams.n_ubatch;
+    bool leapfrog_halves = false;
+    if (can_leapfrog && leapfrog_chats && n_outputs_all > 1 && n_tokens_all < 2*n_leapfrog_min && n_tokens_all <= n_ubatch) {
+        for (const auto & t : batch_inp.tokens) {
+            leapfrog_halves = leapfrog_halves || t.seq_ids != batch_inp.tokens.front().seq_ids;
+        }
+        if (leapfrog_halves) {
+            n_ubatch = (n_tokens_all + 1)/2;
+        }
+    }
+
     bool did_optimize = false;
 
     // handle any pending shifts/copies
@@ -3184,7 +3223,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     llama_memory_context_ptr mctx;
 
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, n_ubatch, embd_all);
         if (!mctx) {
             return -2;
         }
@@ -3274,13 +3313,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
-    // nothing may be read from the first ubatch of a pair
-    const bool can_leapfrog = leapfrog != nullptr && cparams.cb_eval == nullptr &&
-        !cparams.embeddings && !cparams.embeddings_nextn && !layer_inp_dev && !write_h_nextn && !inject_src && !state_src && n_dfly == 0 &&
-        std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; });
-    // for fewer tokens the exchange is too short to be worth it
-    const uint32_t n_leapfrog_min = 32;
-    bool leapfrog_second = false;
+    const auto read_logits = [&](const llm_graph_result * res, const llama_ubatch & ubatch, int64_t n_rows, int64_t i_row) {
+        auto * t_logits = res->get_logits();
+        if (!logits.data || !t_logits || n_rows == 0 || !needs_raw_logits(ubatch, sampling.samplers)) {
+            return;
+        }
+        ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+        GGML_ASSERT(backend_res != nullptr);
+
+        GGML_ASSERT(i_row + n_rows <= n_outputs_all);
+        GGML_ASSERT((i_row + n_rows)*n_vocab <= (int64_t) logits.size);
+        ggml_backend_tensor_get_async(backend_res, t_logits, logits.data + i_row*n_vocab, 0, n_rows*n_vocab*sizeof(float));
+    };
+
+    // the first ubatch of a pair, which is only computed together with the second one
+    struct {
+        llm_graph_result   * res = nullptr;
+        const llama_ubatch * ubatch;
+        int64_t              n_outputs;
+        int64_t              n_outputs_prev;
+    } pair;
+    leapfrog_second = false;
 
     do {
         const auto & ubatch = mctx->get_ubatch();
@@ -3303,15 +3356,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
-        const bool leapfrog_first = !leapfrog_second && can_leapfrog && n_outputs == 0 && ubatch.n_tokens >= n_leapfrog_min &&
-            n_tokens_prev + ubatch.n_tokens < n_tokens_all && ggml_backend_meta_leapfrog_begin(leapfrog);
+        const bool leapfrog_first = !leapfrog_second && can_leapfrog && n_tokens_prev + ubatch.n_tokens < n_tokens_all &&
+            (leapfrog_halves || (leapfrog_prompts && n_outputs == 0 && ubatch.n_tokens >= n_leapfrog_min)) &&
+            ggml_backend_meta_leapfrog_begin(leapfrog);
         if (leapfrog_first) {
             leapfrog_swap();
-        } else if (leapfrog_second) {
-            ggml_backend_meta_leapfrog_next(leapfrog);
+        } else if (leapfrog_second && !ggml_backend_meta_leapfrog_next(leapfrog)) {
+            // the first one had more than one part and ran by itself
+            gf_res_leapfrog_active = nullptr;
+            leapfrog_reusable      = false;
         }
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        const auto n_reused_prev = n_reused;
+
+        auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (leapfrog_first) {
             leapfrog_swap();
@@ -3323,7 +3381,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 res    = nullptr;
             }
         }
+        if (leapfrog_second && res) {
+            leapfrog_swap();
+            read_logits(pair.res, *pair.ubatch, pair.n_outputs, pair.n_outputs_prev);
+            // both can be used again as long as no other graph is allocated
+            gf_res_prev_active = leapfrog_reusable ? pair.res : nullptr;
+            leapfrog_swap();
+        }
         leapfrog_second = leapfrog_first && res;
+        if (leapfrog_second) {
+            pair = { res, &ubatch, n_outputs, n_outputs_prev };
+            leapfrog_reusable = true;
+            if (n_reused == n_reused_prev) {
+                // just allocated, so the tensors of the second one find room beside it
+                gf_res_leapfrog_active = nullptr;
+            }
+        }
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -3361,7 +3434,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
         //}
 
-        auto * t_logits  = res->get_logits();
         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
         auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
 
@@ -3372,18 +3444,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
-            GGML_ASSERT(backend_res != nullptr);
-            GGML_ASSERT(logits.data != nullptr);
-
-            float * logits_out = logits.data + n_outputs_prev*n_vocab;
-
-            if (n_outputs) {
-                GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
-                GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
-            }
+        if (!leapfrog_second) {
+            read_logits(res, ubatch, n_outputs, n_outputs_prev);
         }
 
         // extract embeddings
@@ -4010,7 +4072,8 @@ ggml_cgraph * llama_context::graph_reserve(
     for (auto & res : gf_res_prev) {
         res->reset();
     }
-    gf_res_prev_active = nullptr;
+    gf_res_prev_active     = nullptr;
+    gf_res_leapfrog_active = nullptr;
 
     auto * gf = graph_build_reserve(n_tokens, n_seqs, n_outputs, mctx);
 
@@ -5413,7 +5476,8 @@ void llama_context::opt_epoch_iter(
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
-            gf_res_prev_active = nullptr;
+            gf_res_prev_active     = nullptr;
+            gf_res_leapfrog_active = nullptr;
             res->reset();
 
             auto * gf = model.build_graph(gparams);
