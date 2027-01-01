@@ -200,6 +200,9 @@ struct llama_test_moe_cache_host_info {
 
 LLAMA_API llama_test_moe_cache_host_info llama_test_get_moe_cache_host_info(const struct llama_context * ctx);
 
+// whole experts that the devices of the model keep for good, see llama_model_params::moe_resident_size
+LLAMA_API size_t llama_test_get_moe_resident_count(const struct llama_model * model);
+
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none

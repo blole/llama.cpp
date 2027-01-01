@@ -428,7 +428,8 @@ extern "C" {
 
         GGML_BACKEND_SPLIT_AXIS_MIRRORED = 10, // all values on all backends
         GGML_BACKEND_SPLIT_AXIS_PARTIAL  = 11, // each backend has a partial sum
-        GGML_BACKEND_SPLIT_AXIS_NONE     = 98, // the entire data is on a single device, effectively running without parallelization
+        GGML_BACKEND_SPLIT_AXIS_NONE     = 98, // whole tensors on the devices j with ne[j] != 0, usually one, effectively running without parallelization
+                                               // with several devices the data can differ, e.g. other experts on each, and the result is their sum
 
         // for internal bookkeeping only:
         GGML_BACKEND_SPLIT_AXIS_UNKNOWN = 99,

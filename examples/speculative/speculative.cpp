@@ -105,6 +105,7 @@ int main(int argc, char ** argv) {
 
     // the MoE cache is only used by the target context
     params.moe_cache_size = 0;
+    std::fill(std::begin(params.moe_resident_size), std::end(params.moe_resident_size), 0);
 
     auto llama_init_dft = common_init_from_params(params);
 
