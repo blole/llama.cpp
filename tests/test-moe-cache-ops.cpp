@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +22,7 @@
 #include <functional>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 enum test_result {
@@ -444,6 +447,113 @@ static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std
     }
 
     return ok ? TEST_OK : TEST_FAIL;
+}
+
+// ggml_internal_cache_fill with addresses of the rows, and for some with an address that the old row goes to first
+// some of the rows arrive in host memory only after the start, late: the op waits for them
+// save: false for no addresses for the old rows
+// ne: of the rows in host memory, axis: the tensor has the second of 2 slices of them along it, -1: all of them
+static test_result test_swap(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, ggml_type type, std::array<int64_t, 3> ne, int axis, bool save, bool late) {
+    ggml_context_ptr ctx_ptr = make_context(16);
+    ggml_context *   ctx     = ctx_ptr.get();
+
+    const int64_t n = ne[2];
+
+    std::array<int64_t, 3> ne_dst = ne;
+    if (axis >= 0) {
+        ne_dst[axis] /= 2;
+    }
+    ggml_tensor * dst    = ggml_new_tensor_3d(ctx, type, ne_dst[0], ne_dst[1], ne_dst[2]);
+    ggml_tensor * fills  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n, 8);
+    ggml_tensor * filled = ggml_custom_inplace(ctx, fills, &dst, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+
+    const size_t line_size = ggml_row_size(type, ne[0]); // in host memory
+    const size_t row_size  = line_size*ne[1];
+    const size_t line_dst  = dst->nb[1];
+    const size_t offs      = axis == 0 ? line_dst : axis == 1 ? ne_dst[1]*line_size : 0;
+
+    set_host(filled, axis < 0 ? nullptr : (const void *) offs);
+    filled->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2;
+    filled->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) row_size;
+    filled->op_params[GGML_INTERNAL_OP_PARAMS + 4] = axis == 0 ? (int32_t) line_size : 0;
+    filled->op_params[GGML_INTERNAL_OP_PARAMS + 5] = 2;
+    filled->op_params[GGML_INTERNAL_OP_PARAMS + 7] = (save ? 4 : 0) + ((late ? 6 : 0) << 16);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, filled);
+    if (!supported(backend, gf) || ggml_backend_dev_host_buffer_type(dev) == nullptr) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    // the new rows, then the room for the old ones
+    std::vector<uint8_t> host_ref = random_rows(type, ne[0], ne[1]*2*n, 1);
+    const std::vector<uint8_t> dst_data = random_rows(type, ne_dst[0], ne_dst[1]*n, 2);
+    std::vector<uint8_t> dst_ref = dst_data;
+
+    host_memory host;
+    uint8_t * host_data = host.alloc(dev, host_ref.size());
+    memcpy(host_data, host_ref.data(), host_ref.size());
+
+    host_memory host_open;
+    auto * n_open = (std::atomic<int32_t> *) host_open.alloc(dev, n*sizeof(int32_t));
+
+    std::default_random_engine rng(3);
+    std::vector<int32_t> list(8*n, 0);
+    for (int64_t i = 0; i < n; i++) {
+        list[i] = (int32_t) i;
+    }
+    std::shuffle(list.begin(), list.begin() + n, rng);
+    for (int64_t i = 0; i < n; i++) {
+        list[n + i] = i % 4 == 3 ? -1 : 1;
+        const int64_t addr[2] = { (intptr_t) (host_data + i*row_size), i % 4 == 1 || !save ? 0 : (intptr_t) (host_data + (n + i)*row_size) };
+        memcpy((int64_t *) (list.data() + 2*n) + i, &addr[0], sizeof(int64_t));
+        memcpy((int64_t *) (list.data() + 4*n) + i, &addr[1], sizeof(int64_t));
+        n_open[i] = late && i % 3 != 0;
+        if (n_open[i] != 0) {
+            const int64_t addr_open = (intptr_t) &n_open[i];
+            memcpy((int64_t *) (list.data() + 6*n) + i, &addr_open, sizeof(int64_t));
+            memset(host_data + i*row_size, 0xff, row_size);
+        }
+        if (list[n + i] < 0) {
+            continue;
+        }
+        for (int64_t l = 0; l < ne_dst[1]; l++) {
+            uint8_t * d = dst_ref.data() + (list[i]*ne_dst[1] + l)*line_dst;
+            if (addr[1] != 0) {
+                memcpy(host_ref.data() + (n + i)*row_size + offs + l*line_size, d, line_dst);
+            }
+            memcpy(d, host_ref.data() + i*row_size + offs + l*line_size, line_dst);
+        }
+    }
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx, backend));
+    GGML_ASSERT(buf);
+    set_tensor(dst,   dst_data);
+    set_tensor(fills, list);
+    // host_ref does not change in these rows
+    std::thread writer([&] {
+        for (int64_t i = n - 1; i >= 0; i--) {
+            if (n_open[i] != 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                memcpy(host_data + i*row_size, host_ref.data() + i*row_size, row_size);
+                n_open[i] = 0;
+            }
+        }
+    });
+    const ggml_status status = ggml_backend_graph_compute(backend, gf);
+    writer.join();
+    GGML_ASSERT(status == GGML_STATUS_SUCCESS);
+
+    if (!check(err, "rows of the tensor", dst, dst_ref) || !check(err, "list", fills, list)) {
+        return TEST_FAIL;
+    }
+    for (size_t i = 0; i < host_ref.size(); i++) {
+        if (host_data[i] != host_ref[i]) {
+            err = "host memory: byte " + std::to_string(i%row_size) + " of row " + std::to_string(i/row_size) + " differs";
+            return TEST_FAIL;
+        }
+    }
+    return TEST_OK;
 }
 
 // the ops as a model uses them, for several rounds on the same caches:
@@ -1197,6 +1307,15 @@ static test_case fill_case(ggml_type type, std::array<int64_t, 3> ne, int dim, i
     } };
 }
 
+static test_case swap_case(ggml_type type, std::array<int64_t, 3> ne, int axis, bool save = true, bool late = false) {
+    const std::string name = std::string("swap: type=") + ggml_type_name(type) +
+        ", ne=[" + std::to_string(ne[0]) + "," + std::to_string(ne[1]) + "," + std::to_string(ne[2]) + "], axis=" + std::to_string(axis) +
+        ", save=" + std::to_string(save) + ", late=" + std::to_string(late);
+    return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
+        return test_swap(backend, dev, err, type, ne, axis, save, late);
+    } };
+}
+
 static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1, float share = 0.0f, int n_zero = 0) {
     const uint32_t share_q = (uint32_t) std::lround(share*65536.0f);
     const std::string name = "cache: n_expert=" + std::to_string(n_expert) + ", n_layer=" + std::to_string(n_layer) +
@@ -1250,6 +1369,19 @@ int main(void) {
         fill_case(GGML_TYPE_F32,  { 3, 5, 9 },   2, 16, 9),
         fill_case(GGML_TYPE_Q4_0, { 64, 6, 9 },  2, 16, 6),
         fill_case(GGML_TYPE_Q8_0, { 32, 3, 9 },  2, 16, 6),
+        swap_case(GGML_TYPE_F32,  { 10, 4, 12 },   -1),
+        swap_case(GGML_TYPE_F32,  { 10, 4, 12 },    0),
+        swap_case(GGML_TYPE_F32,  { 10, 4, 12 },    1),
+        swap_case(GGML_TYPE_Q4_0, { 192, 8, 9 },    0),
+        swap_case(GGML_TYPE_Q4_0, { 192, 8, 9 },    1),
+        swap_case(GGML_TYPE_Q2_K, { 512, 70, 16 },  0),
+        swap_case(GGML_TYPE_Q2_K, { 1024, 64, 16 }, 0),
+        swap_case(GGML_TYPE_Q2_K, { 1024, 64, 16 }, 1),
+        swap_case(GGML_TYPE_F32,  { 10, 4, 12 },   -1, true,  true),
+        swap_case(GGML_TYPE_Q2_K, { 512, 70, 16 },  0, true,  true),
+        swap_case(GGML_TYPE_Q2_K, { 1024, 64, 16 }, 1, true,  true),
+        swap_case(GGML_TYPE_F32,  { 10, 3, 12 },   -1, false, true),
+        swap_case(GGML_TYPE_Q2_K, { 512, 70, 16 },  0, false, true),
 
         cache_case(16,  2, 12, 4, 1),
         cache_case(16,  2, 12, 4, 3),
