@@ -10,17 +10,18 @@ Everything in the table runs with `--split-mode tensor`, in short chats; long ch
 <table>
   <tr><th rowspan="2">Model</th><th rowspan="2">Cards</th><th colspan="2">Writing, tokens/s</th><th rowspan="2">Reading,<br>tokens/s</th><th rowspan="2">Measured</th></tr>
   <tr><th>1 chat</th><th>4 chats, total</th></tr>
+  <tr><td><b>CodeSmith-DeepSeek-V4.1-Flash-280B-A16B</b><br>IQ1_M, 64 GB</td><td>3×&nbsp;1070&nbsp;Ti&nbsp;+&nbsp;2×&nbsp;M60,<br>in two machines</td><td align="right">7–9</td><td align="right">10</td><td align="right">6–9</td><td><a href="https://github.com/blole/llama.cpp/issues/82">2027‑01‑01</a></td></tr>
   <tr><td><b>NemoChonk-Nano-95B-A7B</b><br>IQ2_XS, 31 GB</td><td>1070&nbsp;Ti&nbsp;+&nbsp;2×&nbsp;M60</td><td align="right"><b>38</b></td><td align="right"><b>57</b></td><td align="right">155</td><td><a href="https://github.com/blole/llama.cpp/issues/51">2026‑12‑31</a></td></tr>
   <tr><td rowspan="2"><b>Muse-Glimmer-1.5-30B</b> (dense)<br>UD-Q4_K_XL, 16 GB</td><td>2×&nbsp;1070&nbsp;Ti</td><td align="right">20</td><td align="right">48</td><td align="right">253</td><td><a href="https://github.com/blole/llama.cpp/issues/62">2027‑01‑01</a></td></tr>
   <tr><td>2×&nbsp;M60</td><td align="right">21</td><td align="right">43</td><td align="right">147</td><td><a href="https://github.com/blole/llama.cpp/issues/62">2027‑01‑01</a></td></tr>
   <tr><td><b>Qwen4-35B-A3B</b><br>UD-Q4_K_XL, 36 GB</td><td>2×&nbsp;M60</td><td align="right">29</td><td align="right">70</td><td align="right"></td><td><a href="https://github.com/blole/llama.cpp/issues/40">2026‑12‑28</a></td></tr>
   <tr><td><b>gpt-oss-20b</b><br>Q4_K_M</td><td>2×&nbsp;M60</td><td align="right">64</td><td align="right">130</td><td align="right"></td><td><a href="https://github.com/blole/llama.cpp/issues/40">2026‑12‑28</a></td></tr>
-  <tr><td rowspan="2"><b>Qwen3.5-9B</b><br>Q4_K_M</td><td>2×&nbsp;1070&nbsp;Ti</td><td align="right">48</td><td align="right">124</td><td align="right">796</td><td><a href="https://github.com/blole/llama.cpp/issues/43">2026‑12‑29</a></td></tr>
-  <tr><td>2×&nbsp;M60</td><td align="right">49</td><td align="right">110</td><td align="right">673</td><td><a href="https://github.com/blole/llama.cpp/issues/62">2026‑12‑31</a></td></tr>
+  <tr><td><b>Qwen3.5-9B</b><br>Q4_K_M</td><td>2×&nbsp;M60</td><td align="right">49</td><td align="right">110</td><td align="right">673</td><td><a href="https://github.com/blole/llama.cpp/issues/62">2026‑12‑31</a></td></tr>
 </table>
 
 Reading is one prompt at a time.
 A 1070 Ti has 8 GB, and an M60 is two GPUs of 8 GB each.
+CodeSmith is larger than the cards, so part of its experts is in RAM and on an SSD, and the two machines are joined by a 10 Gbit/s cable.
 [How each was measured](https://github.com/blole/llama.cpp/issues/62), with the flags.
 
 For comparison, NemoChonk with the usual `--split-mode layer`, and without a draft model, wrote 16 tokens/s in 1 chat and 33 in 4, on the same kinds of cards.
