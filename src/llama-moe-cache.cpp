@@ -1221,6 +1221,7 @@ struct moe_cache_pins {
 
 }
 
+static int64_t prof_t[4], prof_n[4];
 struct llama_moe_cache::impl {
     // the group that a device caches in its compute buffer
     struct borrowed {
@@ -2592,6 +2593,7 @@ struct llama_moe_cache::impl {
             return;
         }
         hl.n_lookups++;
+        int64_t pt = ggml_time_us(); auto lap = [&](int k) { const int64_t t = ggml_time_us(); prof_t[k] += t - pt; prof_n[k]++; pt = t; };
         const layer & l      = layers[c.il];
         const int32_t pil    = l.phys_il >= 0 ? l.phys_il : c.il;
         group &       g      = groups[l.ig];
@@ -2610,6 +2612,7 @@ struct llama_moe_cache::impl {
 
         const group & gt       = host_tier(g);
         const bool    use_tier = gt.n_host_slots > 0;
+        lap(0);
         if (g.swap) {
             exchange(pil, g, c.n_ids/n_used);
         }
@@ -2617,6 +2620,7 @@ struct llama_moe_cache::impl {
             if (!g.swap && !prepare_host_cache(pil, g, fills)) {
                 GGML_ABORT("the host tier of the MoE cache is too small for the experts selected in layer %d", c.il);
             }
+            lap(1);
             reads.clear();
             for (size_t i = 0; i < fills.size(); ++i) {
                 for (size_t ip = 0; host_miss[i] != 0 && ip < l.experts.size(); ++ip) {
@@ -2628,6 +2632,7 @@ struct llama_moe_cache::impl {
                 }
             }
             read_tier();
+            lap(2);
         }
 
         const int32_t * slot_map = (const int32_t *) l.slot_map->data;
@@ -2660,6 +2665,7 @@ struct llama_moe_cache::impl {
         stats_small.hits   += n_hit;
         stats_small.misses += fills.size();
         stats_small.bytes  += bytes;
+        lap(3);
     }
 
     // the host tier for the experts that the devices get by fills, in place of prepare_host_cache(), and where the ones go that they give up for them
@@ -4048,6 +4054,7 @@ struct llama_moe_cache::impl {
                 name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
         };
         log("ubatch <= 8", stats_small);
+        LLAMA_LOG_INFO("llama_moe_cache: PROF plan %.0f ms, tier plan %.0f, read %.0f in %lld, rest %.0f in %lld\n", prof_t[0]/1e3, prof_t[1]/1e3, prof_t[2]/1e3, (long long) prof_n[2], prof_t[3]/1e3, (long long) prof_n[3]);
         log("ubatch  > 8", stats_large);
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
