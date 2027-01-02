@@ -2424,6 +2424,12 @@ struct ggml_backend_meta_submit_threads {
     }
 };
 
+struct ggml_backend_meta_submit_threads_guard {
+    ggml_backend_meta_submit_threads * threads;
+    explicit ggml_backend_meta_submit_threads_guard(ggml_backend_meta_submit_threads * threads) : threads(threads) { if (threads) { threads->begin(); } }
+    ~ggml_backend_meta_submit_threads_guard() { if (threads) { threads->end(); } }
+};
+
 struct ggml_backend_meta_context {
     std::unique_ptr<ggml_backend_meta_submit_threads> submit_threads;
     enum sync_op_type {
@@ -3785,11 +3791,7 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(
 
     // not worth waking the threads for a single subgraph
     ggml_backend_meta_submit_threads * threads = backend_ctx->n_subgraphs > 1 ? backend_ctx->submit_threads.get() : nullptr;
-    struct threads_guard_t {
-        ggml_backend_meta_submit_threads * threads;
-        explicit threads_guard_t(ggml_backend_meta_submit_threads * threads) : threads(threads) { if (threads) { threads->begin(); } }
-        ~threads_guard_t() { if (threads) { threads->end(); } }
-    } threads_guard(threads);
+    ggml_backend_meta_submit_threads_guard threads_guard(threads);
 
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
         submit.i = i;
@@ -3963,18 +3965,36 @@ static enum ggml_status ggml_backend_meta_leapfrog_compute(ggml_backend_t backen
     }
     backend_ctx->leapfrog = ggml_backend_meta_context::LEAPFROG_OFF;
 
+    struct submit_t {
+        ggml_backend_meta_context * backend_ctx;
+        int                         group;
+        size_t                      i; // subgraph
+
+        static ggml_status run(void * ctx, size_t j) {
+            const submit_t * s = (const submit_t *) ctx;
+            auto & bcj = s->backend_ctx->backend_configs[j];
+            ggml_cgraph * cgraph = (s->group == 0 ? s->backend_ctx->held.cgraphs[j] : bcj.cgraphs)[s->i].cgraph_main;
+            return cgraph->n_nodes == 0 ? GGML_STATUS_SUCCESS : ggml_backend_graph_compute_async(bcj.backend, cgraph);
+        }
+    };
+    ggml_backend_meta_submit_threads_guard threads_guard(backend_ctx->submit_threads.get());
+    ggml_backend_meta_submit_threads * threads = backend_ctx->submit_threads.get();
+
     auto submit = [&](int group, size_t i) -> ggml_status {
         const auto & sync = (group == 0 ? backend_ctx->held.subgraph_sync : backend_ctx->subgraph_sync)[i];
         backend_ctx->comm_allreduce_wait(backend_ctx->comm_ctx, group);
-        for (const size_t j : backend_ctx->start_order) {
-            auto & bcj = backend_ctx->backend_configs[j];
-            ggml_cgraph * cgraph_ij = (group == 0 ? backend_ctx->held.cgraphs[j] : bcj.cgraphs)[i].cgraph_main;
-            if (cgraph_ij->n_nodes == 0) {
-                continue;
-            }
-            const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, cgraph_ij);
+        submit_t part = { backend_ctx, group, i };
+        if (threads) {
+            const ggml_status status = threads->run(submit_t::run, &part);
             if (status != GGML_STATUS_SUCCESS) {
                 return status;
+            }
+        } else {
+            for (const size_t j : backend_ctx->start_order) {
+                const ggml_status status = submit_t::run(&part, j);
+                if (status != GGML_STATUS_SUCCESS) {
+                    return status;
+                }
             }
         }
         if (sync.type == ggml_backend_meta_context::SYNC_ALLREDUCE &&
