@@ -581,6 +581,22 @@ int64_t ggml_time_us(void) {
 }
 #endif
 
+void ggml_step_prof(const char * what) {
+    static FILE * file = NULL;
+    static int    state = 0;
+    if (state == 0) {
+        const char * name = getenv("LLAMA_STEP_PROF");
+        file  = name != NULL ? fopen(name, "w") : NULL;
+        state = 1;
+    }
+    if (file != NULL) {
+        fprintf(file, "%s %" PRId64 "\n", what, ggml_time_us());
+        if (what[0] == 'D') {
+            fflush(file);
+        }
+    }
+}
+
 int64_t ggml_cycles(void) {
     return clock();
 }
