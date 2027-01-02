@@ -1354,8 +1354,8 @@ static void bench_swap(ggml_backend_t backend, ggml_backend_dev_t dev, ggml_type
         ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx, backend));
         GGML_ASSERT(buf);
 
-        for (const char * mode : { "0", "1" }) {
-            for (const char * blocks : { "2", "8", "32" }) {
+        for (const char * mode : { "0", "1", "2" }) {
+            for (const char * blocks : { "1", "2", "4", "8", "32" }) {
                 if (!with_out && (*mode != '0' || *blocks != '2')) {
                     continue;
                 }
@@ -1376,7 +1376,7 @@ static void bench_swap(ggml_backend_t backend, ggml_backend_dev_t dev, ggml_type
                         memcpy((int64_t *) (list.data() + 4*n) + i, &addr[1], sizeof(int64_t));
                     }
                     set_tensor(fills, list);
-                    const int n_rep = 100;
+                    const int n_rep = 60;
                     for (int r = 0; r < 5; r++) {
                         ggml_backend_graph_compute(backend, gf);
                     }
