@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -983,6 +984,63 @@ std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot
     return res;
 }
 
+// the batches that a token of each of these slots takes with a stream per slot, the ids are sorted
+// one batch holds the slots at an equal distance from each other, see llama_batch_allocr::split_equal()
+static int count_stream_batches(std::vector<int> ids) {
+    int res = 0;
+    while (!ids.empty()) {
+        std::vector<int> best = { ids[0] };
+        for (size_t i = 0; i < ids.size(); i++) {
+            for (size_t j = i + 1; j < ids.size(); j++) {
+                const int step = ids[j] - ids[i];
+                if (ids[i] + step * (int) best.size() > ids.back()) {
+                    break; // too far apart for a longer one
+                }
+                std::vector<int> run = { ids[i], ids[j] };
+                while (std::binary_search(ids.begin(), ids.end(), run.back() + step)) {
+                    run.push_back(run.back() + step);
+                }
+                if (run.size() > best.size()) {
+                    best = std::move(run);
+                }
+            }
+        }
+        ids.erase(std::remove_if(ids.begin(), ids.end(), [&](int id) {
+            return std::binary_search(best.begin(), best.end(), id);
+        }), ids.end());
+        res++;
+    }
+    return res;
+}
+
+// of the free slots that hold as little as the first one, the first that is computed in the fewest batches with the busy ones
+static const server_slot_info * pick_batched_slot(const std::vector<server_slot_info> & slots, const std::vector<const server_slot_info *> & free_slots) {
+    const server_slot_info * res = free_slots[0];
+
+    int n_batches_best = INT_MAX;
+    for (const auto * slot : free_slots) {
+        if ((slot->prompt->n_tokens() == 0) != (free_slots[0]->prompt->n_tokens() == 0)) {
+            break;
+        }
+
+        std::vector<int> ids;
+        for (const auto & other : slots) {
+            if (other.is_processing || other.id == slot->id) {
+                ids.push_back(other.id);
+            }
+        }
+        std::sort(ids.begin(), ids.end());
+
+        const int n_batches = count_stream_batches(std::move(ids));
+        if (n_batches < n_batches_best) {
+            n_batches_best = n_batches;
+            res = slot;
+        }
+    }
+
+    return res;
+}
+
 server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const {
     const server_slot_info * ret = nullptr;
 
@@ -1084,10 +1142,10 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // find an empty slot, or the one that has been least recently used
     if (ret == nullptr) {
-        const auto free_slots = get_free_slot_infos(slots, 1, -1);
+        const auto free_slots = get_free_slot_infos(slots, separate_streams ? slots.size() : 1, -1);
 
         if (!free_slots.empty()) {
-            ret = free_slots[0];
+            ret = separate_streams ? pick_batched_slot(slots, free_slots) : free_slots[0];
 
             SLT_INF(*ret, "selected slot by LRU, n_tokens = %d, t_last = %" PRId64 "\n", ret->prompt->n_tokens(), ret->t_last_used);
 

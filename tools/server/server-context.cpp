@@ -1686,6 +1686,7 @@ private:
 
         // Necessary similarity of prompt for slot selection
         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
+        slot_sched.separate_streams       = !params_base.kv_unified;
 
         const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
 
