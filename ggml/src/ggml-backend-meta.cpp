@@ -2808,6 +2808,12 @@ enum ggml_backend_meta_compute_mode {
     GGML_BACKEND_META_SUBMIT, // run the subgraphs of the last build, needs no graph
 };
 
+static void ggml_backend_meta_copy_first(ggml_backend_meta_context * backend_ctx, const ggml_backend_meta_context::subgraph_sync_config & sync) {
+    for (size_t j = 1; j < backend_ctx->backend_configs.size(); j++) {
+        ggml_backend_tensor_copy_async(backend_ctx->backend_configs[0].backend, backend_ctx->backend_configs[j].backend, sync.nodes[0], sync.nodes[j]);
+    }
+}
+
 static enum ggml_status ggml_backend_meta_graph_compute_impl(
         ggml_backend_t backend, struct ggml_cgraph * cgraph, enum ggml_backend_meta_compute_mode mode) {
     GGML_ASSERT(cgraph == nullptr || cgraph->grads == nullptr);
@@ -3859,10 +3865,7 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(
                 return status;
             }
         } else if (sync_type == ggml_backend_meta_context::SYNC_FIRST) {
-            const auto & nodes = backend_ctx->subgraph_sync[i].nodes;
-            for (size_t j = 1; j < n_backends; j++) {
-                ggml_backend_tensor_copy_async(backend_ctx->backend_configs[0].backend, backend_ctx->backend_configs[j].backend, nodes[0], nodes[j]);
-            }
+            ggml_backend_meta_copy_first(backend_ctx, backend_ctx->subgraph_sync[i]);
         }
     }
     return GGML_STATUS_SUCCESS;
@@ -3958,6 +3961,9 @@ static enum ggml_status ggml_backend_meta_leapfrog_compute(ggml_backend_t backen
             if (lag < 0 || sync.type == ggml_backend_meta_context::SYNC_NONE) {
                 continue;
             }
+            if (sync.type == ggml_backend_meta_context::SYNC_FIRST) {
+                continue; // the devices copy it in the order of their queues, and it belongs to its graph
+            }
             // a shared tensor is only up to date once it is reduced, which the lag does not know about
             const ggml_tensor * node = sync.nodes[0];
             if (sync.type != ggml_backend_meta_context::SYNC_ALLREDUCE || (node->view_src != nullptr && node->view_src->op == GGML_OP_NONE) ||
@@ -3998,6 +4004,9 @@ static enum ggml_status ggml_backend_meta_leapfrog_compute(ggml_backend_t backen
         if (sync.type == ggml_backend_meta_context::SYNC_ALLREDUCE &&
                 !backend_ctx->comm_allreduce_begin(backend_ctx->comm_ctx, const_cast<ggml_tensor **>(sync.nodes.data()), group, /*probe =*/ false)) {
             return GGML_STATUS_FAILED;
+        }
+        if (sync.type == ggml_backend_meta_context::SYNC_FIRST) {
+            ggml_backend_meta_copy_first(backend_ctx, sync);
         }
         return GGML_STATUS_SUCCESS;
     };
