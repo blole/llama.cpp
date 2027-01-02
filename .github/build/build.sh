@@ -73,7 +73,7 @@ fi
 
 mkdir -p "$CCACHE_DIR" "$NVCC_CACHE_DIR"
 cd /src/build
-targets=(llama-server ggml-rpc-server llama-bench llama-perplexity test-backend-ops test-llama-archs)
+targets=(llama-server ggml-rpc-server llama-bench llama-perplexity test-backend-ops test-llama-archs test-moe-cache-ops)
 if grep -qs test-backend-allreduce ../tests/CMakeLists.txt; then
   targets+=(test-backend-allreduce)
 fi
