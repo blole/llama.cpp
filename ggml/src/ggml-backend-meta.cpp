@@ -2431,6 +2431,7 @@ struct ggml_backend_meta_context {
         SYNC_ALLREDUCE,
         SYNC_TOP_K,
         SYNC_GET_ROWS,
+        SYNC_FIRST, // the first backend computes it, the others get a copy
     };
     struct subgraph_sync_config {
         sync_op_type               type = SYNC_NONE;
@@ -2511,6 +2512,10 @@ struct ggml_backend_meta_context {
     buffer_epochs               epochs;
 
     std::vector<size_t> start_order;
+
+    // Devices of different kinds round differently, so that on near ties each selects other experts of a MoE model.
+    // Then the first one computes the tensors with GGML_TENSOR_FLAG_AGREE for all.
+    bool                                 sync_agree     = false;
 
     void *                               comm_ctx       = nullptr;
     ggml_backend_reg_t                   comm_reg       = nullptr;
@@ -2593,8 +2598,17 @@ struct ggml_backend_meta_context {
             name += ggml_backend_dev_name(simple_dev);
             simple_backends.push_back(ggml_backend_dev_init(simple_dev, params));
             backend_configs.emplace_back(simple_backends.back(), n_reduce_steps);
+            // the description of a device behind a network is its address, so nothing is known about its kind
+            sync_agree = sync_agree || (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(simple_dev)), "RPC") != 0 &&
+                strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_meta_dev_simple_dev(meta_dev, 0))), "RPC") != 0 &&
+                strcmp(ggml_backend_dev_description(simple_dev), ggml_backend_dev_description(ggml_backend_meta_dev_simple_dev(meta_dev, 0))) != 0);
         }
         name += ")";
+
+        const char * GGML_META_SYNC_EXPERTS = getenv("GGML_META_SYNC_EXPERTS");
+        if (GGML_META_SYNC_EXPERTS != nullptr) {
+            sync_agree = atoi(GGML_META_SYNC_EXPERTS) != 0;
+        }
 
         // the first backend may not know how to reduce with the others while a later one does (e.g. RPC with a local device)
         for (size_t i = 0; i < n_devs && n_devs > 1 && comm_ctx == nullptr; i++) {
@@ -2896,6 +2910,10 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(
                         ggml_backend_meta_get_split_state(node->src[1], /*assume_sync =*/ true).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
                     return ggml_backend_meta_context::SYNC_GET_ROWS;
                 }
+                if (backend_ctx->sync_agree && (node->flags & GGML_TENSOR_FLAG_AGREE) && node->op != GGML_OP_NONE && node->view_src == nullptr &&
+                        ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && ggml_is_contiguous(node)) {
+                    return ggml_backend_meta_context::SYNC_FIRST;
+                }
                 return ggml_backend_meta_context::SYNC_NONE;
             };
 
@@ -3039,7 +3057,8 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(
 
                     const auto next_sync = get_node_sync_op(next);
                     if (next_sync == ggml_backend_meta_context::SYNC_TOP_K ||
-                            next_sync == ggml_backend_meta_context::SYNC_GET_ROWS) {
+                            next_sync == ggml_backend_meta_context::SYNC_GET_ROWS ||
+                            next_sync == ggml_backend_meta_context::SYNC_FIRST) {
                         return i_delayed;
                     }
                     if (next_sync != ggml_backend_meta_context::SYNC_ALLREDUCE) {
@@ -3135,6 +3154,12 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(
                 const bool new_subgraph = (i + 1 == cgraph->n_nodes) || (sync_op != ggml_backend_meta_context::SYNC_NONE);
                 if (!new_subgraph) {
                     continue;
+                }
+
+                if (sync_op == ggml_backend_meta_context::SYNC_FIRST) {
+                    for (size_t j = 1; j < n_backends; j++) {
+                        backend_ctx->backend_configs[j].nodes[i]->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+                    }
                 }
 
                 merges.clear();
@@ -3832,6 +3857,11 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(
             const ggml_status status = sync_get_rows(i);
             if (status != GGML_STATUS_SUCCESS) {
                 return status;
+            }
+        } else if (sync_type == ggml_backend_meta_context::SYNC_FIRST) {
+            const auto & nodes = backend_ctx->subgraph_sync[i].nodes;
+            for (size_t j = 1; j < n_backends; j++) {
+                ggml_backend_tensor_copy_async(backend_ctx->backend_configs[0].backend, backend_ctx->backend_configs[j].backend, nodes[0], nodes[j]);
             }
         }
     }

@@ -2646,6 +2646,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
     }
+    // with a tensor split each device selects the experts itself, and the slices of different experts do not add up
+    (selected_experts->view_src != nullptr ? selected_experts->view_src : selected_experts)->flags |= GGML_TENSOR_FLAG_AGREE;
     cb(selected_experts, "ffn_moe_topk", il);
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
