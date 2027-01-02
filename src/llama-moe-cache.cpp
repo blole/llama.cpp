@@ -1335,6 +1335,7 @@ struct llama_moe_cache::impl {
         // so that the host tier has few of the experts that the devices have too
         bool late = false; // the devices wait for the experts that are still being read into the host tier, not the lookup
         bool swap = false;
+        bool swap_all = true;             // swap_in are all the slots of the host tier
         std::vector<int32_t> swap_in;     // slots of the host tier whose experts the devices got at the last lookup
         std::vector<int32_t> swap_out[2]; // slots of the host tier that the devices write to since the last lookup, and since the one before
 
@@ -2748,6 +2749,15 @@ struct llama_moe_cache::impl {
         g.swap_out[1].swap(g.swap_out[0]);
         g.swap_out[0].clear();
 
+        // after other uses of the host tier, it can have any of the experts that the devices have
+        if (g.swap_all) {
+            g.swap_all = false;
+            g.swap_in.clear();
+            for (int32_t s = 0; s < lru.n_slots; ++s) {
+                g.swap_in.push_back(s);
+            }
+        }
+
         // the devices have these, unless this lookup takes their slots
         for (int32_t s : g.swap_in) {
             const int32_t key = lru.key_of[s];
@@ -2819,6 +2829,7 @@ struct llama_moe_cache::impl {
 
     // for the other uses of the host tier, once the graphs with a lookup are done: the devices have written everything
     static void end_exchange(group & g) {
+        g.swap_all = true;
         for (auto & slots : g.swap_out) {
             for (int32_t s : slots) {
                 g.host_lru.busy[s] = 0;
