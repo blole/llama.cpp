@@ -1500,7 +1500,9 @@ void llama_context::synchronize() {
         return;
     }
 
+    if (n_queued_tokens > 0) { ggml_step_prof("sync"); }
     ggml_backend_sched_synchronize(sched.get());
+    if (n_queued_tokens > 0) { ggml_step_prof("synced"); }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -2478,6 +2480,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    ggml_step_prof("applied");
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -2490,6 +2493,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
+        ggml_step_prof("reused");
     } else {
         gf_res_prev_active = nullptr;
         res->reset();
@@ -2525,6 +2529,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+        ggml_step_prof("built");
     }
 
     // set the input data for the input tensors
@@ -2541,7 +2546,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    ggml_step_prof("inputs");
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    ggml_step_prof("launched");
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -3070,6 +3077,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    ggml_step_prof("Decode");
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);

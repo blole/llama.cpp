@@ -643,6 +643,7 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
 
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
+    struct prof { prof() { ggml_step_prof("sample"); } ~prof() { ggml_step_prof("sampled"); } } step_prof;
 
     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
     const auto tm = gsmpl->tm();
@@ -660,6 +661,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     gsmpl->set_logits(ctx, idx, use_top_k ? gsmpl->k_first : 0);
 
+    ggml_step_prof("logits");
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
     {
