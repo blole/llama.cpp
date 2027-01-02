@@ -157,7 +157,7 @@ struct common_sampler {
             for (uint32_t i = 0; i < sampled_logits_count; i++) {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
-        } else if (const int32_t n_top = llama_get_logits_top_k_ith(ctx, idx, top_k, &sampled_ids, &sampled_logits); n_top > 0) {
+        } else if (const int32_t n_top = llama_get_logits_top_k_ith(ctx, idx, getenv("NO_TOP_LOGITS") ? 0 : top_k, &sampled_ids, &sampled_logits); n_top > 0) {
             cur.resize(n_top);
             for (int32_t i = 0; i < n_top; i++) {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
