@@ -439,6 +439,20 @@ struct common_params_speculative {
 
         return needs_rs_seq ? draft.n_max : 0u;
     }
+
+    // rollback room for n-gram drafts: a longer draft than n_rs_seq needs a state checkpoint and, if rejected, a second decode
+    uint32_t need_n_rs_seq_replay() const {
+        uint32_t res = 0;
+
+        for (auto t : types) {
+            if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD)     res = std::max(res, (uint32_t) std::max(0, ngram_mod.n_max));
+            if (t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE)  res = std::max(res, (uint32_t) ngram_simple.size_m);
+            if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K)   res = std::max(res, (uint32_t) ngram_map_k.size_m);
+            if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V) res = std::max(res, (uint32_t) ngram_map_k4v.size_m);
+        }
+
+        return res;
+    }
 };
 
 struct common_params_diffusion {
