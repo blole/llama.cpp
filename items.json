@@ -3883,11 +3883,13 @@
   ],
   "author": "TBX3D",
   "state": "open",
-  "text": "## Overview\r\n\r\naddresses issue #35126. if `ne11` goes above 512 then there's a fair amount of prefill slowdown (around `~21.5%` on `Phi-4-mini Q6_K` at 2048 tokens of prefill, and a microbatch of 2048 tokens). This happens because after `ne11` reaches `1024+`, MMQ's unpacking hits a ~15 TFLOPS limit, while dequant + hipBLAS handles the FP16 conversion that is necessary because hipBLAS can't run on packed `Q6_K` itself, and instead reaches 20-24 TFLOPS. By limiting MMQ for `Q6_K` on RDNA 3.5 to `ne11 <= 512`, we can still get boosts where it's applicable (257 to 512 tokens of prefill) and cap ourselves off before it starts reducing tok/s. It even helps `Q4_K_M` models that use `Q6_K` as well.\r\n\r\n## Additional information\r\n\r\n<details>\r\n<summary>Benchmarks and test commands (Radeon 8060S, gfx1151, ROCm 10.2, tested against commit 6ea86e8)</summary>\r\n\r\nBuild:\r\n```sh\r\nHIPCXX=\"$(hipconfig -l)/clang\" HIP_PATH=\"$(hipconfig -R)\" \\\r\ncmake -B build -G Ninja -DGGML_HIP=ON -DGPU_TARGETS=gfx1151 -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=ON\r\ncmake --build build -j --target test-backend-ops llama-bench llama-perplexity\r\n```\r\n\r\nPhi-4-mini-instruct-Q6_K.gguf (`llama-bench -ub 2048 -p 257,300,512,1024,2048 -n 0 -r 3`):\r\n\r\n| test | master (<=256) | all ne11 | ne11 <= 512 |\r\n| :--- | ---: | ---: | ---: |\r\n| pp257 | 1502.66 +/- 14.63 | 1751.06 +/- 18.30 | 1681.93 +/- 69.77 |\r\n| pp300 | 1679.22 +/- 13.15 | 1820.12 +/- 38.98 | 1812.18 +/- 42.49 |\r\n| pp512 | 1967.10 +/- 29.39 | 2111.32 +/- 59.17",
   "title": "hip : raise Q6_K MMQ batch limit to 512 on RDNA 3.5",
   "url": "https://github.com/ggml-org/llama.cpp/pull/36466",
   "why": "new",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "only for AMD's RDNA 3.5",
+  "verdict": "skip"
  },
  {
   "id": "pr:35190",
@@ -3897,11 +3899,13 @@
   ],
   "author": "clarkbox",
   "state": "open",
-  "text": "## Overview\n\nOn RDNA4, one-column MMVQ ran 8 warps on every row for Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS, and MMVQ at 2 to 8 columns ran 1 warp and 1 row per block.\n\nThis is now rebased on the per-card config tables from #36068. The settings are rows in mmvq-config-rdna4.cuh.\n\nOne column of those types takes the fewest of 1, 2 or 4 warps that covers the row in one pass. Longer rows stay at 8. 1 warp is only used with expert ids. Without ids, 2 or 4 warps are only used when the launch has at least 4096 warps, because launches of about 2048 warps are slow on the R9700.\n\nAt 2 to 8 columns the types that gain from it use 2 or 4 warps and 2 rows per block. Q4_K and Q5_K do so at 2 columns only. On an odd row count the second row of the last block reads the last row again, so the loads stay in bounds.\n\nOther cards keep their settings. Against master, the existing MMVQ kernels compile to the same instructions on gfx900, gfx90a, gfx942, gfx1011, gfx1030, gfx1100, gfx1151 and on sm_61, sm_75, sm_89, sm_120 and sm_121. The other AMD builds gain 66 empty stubs that the host never launches.\n\nThe new tests cover the 2 and 4 warp launches without ids.\n\nLike #24386, this tunes one-column Q4_K and Q6_K on RDNA4, but it varies the warp count with row length and keeps 8 for long rows.\n\n## Additional information\n\n### Numbers\n\nMaster is 5b90097e9 and PR is 644822852, on one Radeon AI PRO R9700 at a 300 W stock cap with DPM auto, in ABBA order with -r 3, over 14",
   "title": "HIP: size RDNA4 MMVQ warps by row length and widen 2-8 column blocks",
   "url": "https://github.com/ggml-org/llama.cpp/pull/35190",
   "why": "older, changed",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "only for AMD's RDNA 4",
+  "verdict": "skip"
  },
  {
   "id": "issue:36482",
@@ -3910,11 +3914,13 @@
   ],
   "author": "A6y55",
   "state": "open",
-  "text": "## Summary\nA CUDA scratch memory allocation failure can abort the entire process instead of failing just the affected inference request.\n\n## Technical details\n\nIn `ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml_cuda_pool_leg::alloc()` uses `CUDA_CHECK` when a scratch allocation still fails after reclaiming cached allocations. `ggml_cuda_pool_vmm::alloc()` routes CUDA virtual memory failures through `CU_CHECK`. Both checks lead to `ggml_cuda_error()` and `ggml_abort()`, which terminates the process rather than raising a catchable allocation error. Return or throw a recoverable out-of-memory error and let the server fail the request and release its slot.\n\n## Environment/version\nCommit `96333d3`. The affected paths are the legacy and virtual memory CUDA pools. The available test image was a non-CUDA build, so the runtime test covered the common fatal handler only.\n\n## Steps to reproduce\nThe report exercised the installed library's fatal handler in a disposable local subprocess and checked whether the process survived or caught an exception. It then traced both CUDA pool error paths to that handler in the source. An allocator-level regression test on a CUDA build can simulate allocation failure and assert that the server remains available.\n\n## Expected behavior\nReport a recoverable out-of-memory error for the affected operation, release its request slot, and continue serving other requests.\n\n## Actual behavior\nThe subprocess exited with `SIGABRT`, and its exception handler was not reach",
   "title": "CUDA scratch allocation failures use a process-wide abort",
   "url": "https://github.com/ggml-org/llama.cpp/issues/36482",
   "why": "new",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "running out of VRAM ends the whole server, as we have seen on the M60s, but there is no fix yet",
+  "verdict": "watch"
  },
  {
   "id": "pr:36490",
@@ -3923,11 +3929,13 @@
   ],
   "author": "xiejian66",
   "state": "open",
-  "text": "## Overview\n\nCUDA `SUM` now accepts sliced F32 views, including permuted slices. This fixes an abort in static `ggml_opt` graphs with padded output rows and a loss pre-allocated on CUDA.\n\n## Additional information\n\n#28851 covered permutations without gaps. On `6ea86e8416`, `test-backend-ops` reports 10/10 for CUDA `SUM` but skips both `slice=1` cases. Both now pass, along with a new multi-block case (13/13 on an RTX 3070 Laptop GPU and an A100 PCIe). Ref #14909.\n\nThe flat path is unchanged. For views with gaps, adjacent threads read along the smallest byte stride. Up to 1,024 elements fit in one block. For larger inputs the existing reduction combines at most 2,048 partial sums (8 KiB).\n\nThe new path requires float-aligned data and strides. Byte offsets are 64-bit. The element count is limited to `INT_MAX` so the addition in [fastdiv](https://github.com/ggml-org/llama.cpp/blob/6ea86e84164929ef675bc0dbbfaef131f9117427/ggml/src/ggml-cuda/common-fastdiv.cuh#L36-L43) fits in 32 bits.\n\n<details>\n<summary>Reproducing the ggml_opt abort</summary>\n\nIn a static graph, [the scheduler](https://github.com/ggml-org/llama.cpp/blob/6ea86e84164929ef675bc0dbbfaef131f9117427/ggml/src/ggml-backend.cpp#L1404-L1408) cannot move the pre-allocated loss to the CPU.\n\nInsert these lines just before [`ggml_set_name(outputs, \"outputs\")`](https://github.com/ggml-org/llama.cpp/blob/6ea86e84164929ef675bc0dbbfaef131f9117427/tests/test-opt.cpp#L130-L133) in a local copy of `tests/test-opt.cpp`. This puts a g",
   "title": "cuda : support SUM on sliced F32 views",
   "url": "https://github.com/ggml-org/llama.cpp/pull/36490",
   "why": "new",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "for training graphs, which we don't run",
+  "verdict": "skip"
  },
  {
   "id": "pr:36499",
@@ -3936,11 +3944,13 @@
   ],
   "author": "JohannesGaessler",
   "state": "open",
-  "text": "This PR revises the logic for cuBLAS/hipBLAS regarding whether the selection of functions/arguments is optimal in terms of performance. It also makes it so that the CUDA backend respects `ggml_prec` for sources and the accumulators. Since Ampere and later support TF32 precision for sources I added this as a precision in `ggml.h`. If the precision is set to FP32 that guarantees that that precision is actually used for the sources but reduces performance due to a lack of tensor core support. As of right now only test code sets FP32 precision for sources so this should not be causing any performance regressions.\n\n## Requirements\n\n<!-- IMPORTANT: Please do NOT delete this section, otherwise your PR may be rejected -->\n\n- I have read and agree with the [contributing guidelines](https://github.com/ggml-org/llama.cpp/blob/master/CONTRIBUTING.md)\n- AI usage disclosure: Implemented by Gemini 4 Neon under my supervision.",
   "title": "CUDA/HIP: better BLAS selection, respect ggml_prec",
   "url": "https://github.com/ggml-org/llama.cpp/pull/36499",
   "why": "new",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "changes how matrices in 16 bits are multiplied on Pascal; none of our models relies on it, but look again when it merges",
+  "verdict": "watch"
  },
  {
   "id": "pr:36502",
@@ -3949,11 +3959,13 @@
   ],
   "author": "jgjoe",
   "state": "open",
-  "text": "## Overview\n\nKeep `v_states` as a 3D `{n_embd_head_v, n_head, n_tokens}` tensor when calling `build_attn` in `src/models/plm.cpp`, and re-enable PLM in `tests/test-llama-archs.cpp`. Flattening `v_states` to 2D caused `llama_kv_cache::cpy_v` to assert (`GGML_ASSERT(a->ne[0] == b->ne[0])`) on the non-transposed flash attention path.\n\nThis aligns PLM with `minicpm3.cpp` and `llama_kv_cache::cpy_v`:\n\nhttps://github.com/ggml-org/llama.cpp/blob/7f5d6806daf908a21f9ce87afc5ef23eb6e5086e/src/models/plm.cpp#L121-L135\n\nhttps://github.com/ggml-org/llama.cpp/blob/7f5d6806daf908a21f9ce87afc5ef23eb6e5086e/src/models/minicpm3.cpp#L159-L167\n\nBecause PLM uses the same MLA attention layout as MiniCPM3 and DeepSeek2, this change also adds `LLM_ARCH_PLM` to `llm_arch_supports_sm_tensor()` so `-sm tensor` returns an unsupported-architecture error instead of asserting in `ggml-backend-meta.cpp`, and configures partial RoPE dimensions in the PLM test fixture.\n\nFixes #36489\n\n## Additional information\n\nVerified using synthetic `plm` and `minicpm3` fixtures generated by `test-llama-archs` and `test-llama-context` on Linux (WSL2, GCC 13.3, CUDA 13.2, CPU + NVIDIA RTX 5080). Real `PLM-1.8B` weights from Hugging Face were not downloaded for this test run.\n\n<details>\n<summary>Test commands and results</summary>\n\nBefore the fix (unmodified `src/models/plm.cpp` with PLM enabled in `test-llama-archs`):\n\n```text\nggml/src/ggml.c:4161: GGML_ASSERT(a->ne[0] == b->ne[0]) failed (SIGABRT)\n```\n\nAfter the fix (`c8c22",
   "title": "plm : keep 3D V tensor shape for flash attention",
   "url": "https://github.com/ggml-org/llama.cpp/pull/36502",
   "why": "new",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "a fix for PLM, which we don't run",
+  "verdict": "skip"
  },
  {
   "id": "issue:36503",
@@ -3963,11 +3975,13 @@
   ],
   "author": "dex2code",
   "state": "open",
-  "text": "### Name and Version\n\nObserved on a recent CUDA build (Jan 2026) with a single-GPU machine; root cause verified against master `7f5d680` (2027-01-01) by source inspection and GGUF header dumps.\n\n### Operating system\n\nLinux (systemd service log).\n\n### GGML backends\n\nCUDA (single GPU) + CPU.\n\n### Problem\n\n`qwen4exp` GGUFs whose `blk.1.ple_conv1d.weight` is stored in **BF16** (e.g. ISTA-DASLab GSQ-RCO builds) cannot use the direct depthwise conv on CUDA: `supports_op` rejects the BF16 kernel, the scheduler places the op on the CPU, and `resolve_fused_ops` disables the fusion:\n\n```\nW resolve_fused_ops: layer 1 is assigned to device CUDA0 but direct depthwise conv is assigned to device CPU (usually due to missing support)\nW resolve_fused_ops: direct depthwise conv not supported, set to disabled\n```\n\nThe model still runs correctly via the im2col + mul_mat fallback, but the direct conv (introduced for the PLE conv in #34164) is silently lost on every CUDA setup, and on setups where the op ends up resident on the CPU side the conv runs there every layer (see the related #34598, where the symptom is the same warning; its cause is the Meta backend under `-sm tensor`, this issue is plain single-GPU CUDA).\n\nSYCL already handles this exact case: #34391 added a BF16 kernel path for `GGML_OP_CONV_2D_DW` on SYCL (its description even notes ggml-org's Qwen4-35B-A3B GGUF has a BF16 `blk.1.ple_conv1d.weight`). CUDA is the remaining backend without it.\n\n### Evidence\n\nGGUF headers (parsed with `g",
   "title": "CUDA: CONV_2D_DW rejects BF16 kernels, so the direct PLE conv is disabled on qwen4exp GGUFs with BF16 ple_conv1d (ISTA-DASLab GSQ-RCO)",
   "url": "https://github.com/ggml-org/llama.cpp/issues/36503",
   "why": "new",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "Qwen4 files with a BF16 convolution compute it the slow way; our logs of the last three days don't show that ours does",
+  "verdict": "watch"
  },
  {
   "id": "pr:36297",
@@ -3977,11 +3991,13 @@
   ],
   "author": "am17an",
   "state": "merged",
-  "text": "## Overview\n\nA CUDA MMQ kernel for `MUL_MAT_ID` with Q4_K and Q5_K experts, to speed up prompt processing of MoE models.\n\nThe regular MMQ copies the weights of every tile through shared memory. In a MoE layer the tokens are spread over many experts, so a tile has few columns and most of its time goes into loading weights. In the new kernel:\n\n- each lane loads its part of the weights from VRAM straight to registers, in the order of the tensor core fragments; only src1 goes through shared memory\n- one persistent block per SM runs the tiles, and the loads of the next K step overlap the MMAs of the current one\n- only the columns that have data are computed, so one tile width is enough\n- gate and up can be fused with the GLU, as in the regular MMQ\n- src1 and dst can be F32 or BF16\n\nThe weights keep the normal ggml layout, so there is no conversion at load time.\n\nWhen it is used (`ggml_cuda_should_use_mmq_moe`):\n\n- Q4_K or Q5_K experts, at least 512 values per row (a multiple of 256) and a multiple of 128 rows\n- discrete Ampere and DGX Spark: above 24 tokens, where few-row MMQ stops, if the weights of one expert are at most 16 MiB. With larger experts (Mixtral 8x7B has 33 MB) the regular MMQ was faster on the DGX Spark, as its wider tiles load the weights less often. I could not test these on Ampere\n- discrete Ada and Blackwell: also at least 2 (Q4_K) or 6 (Q5_K) tokens per expert on average, and at least 64 (Q4_K) or 128 (Q5_K) tokens on Blackwell. Below that, the current kernels ",
   "title": "CUDA: add an MMQ kernel for Q4_K and Q5_K MoE experts",
   "url": "https://github.com/ggml-org/llama.cpp/pull/36297",
   "why": "new",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "merged; the new kernel needs tensor cores, which our cards don't have",
+  "verdict": "skip"
  },
  {
   "id": "pr:35176",
@@ -3990,11 +4006,13 @@
   ],
   "author": "orangedude27",
   "state": "open",
-  "text": "## Overview\n\nPass `hparams.indexer_top_k` as `n_kv_max` from NemoChonk's `build_mqa` through `llm_graph_context::build_attn(llm_graph_input_attn_kv *, ...)` into `build_attn_mha`, and drop `inp->self_attn_mask.rows` when an explicit `mask` is supplied. Previously `build_attn` hardcoded `n_kv_max = 0`, which prevented FlashAttention backends from taking their sparse attention path on NemoChonk's top-k masked MQA layers and forced dense O(N^2) attention over the full KV cache.\n\nThe affected lines on master:\n\nhttps://github.com/ggml-org/llama.cpp/blob/e922afc6eaafefa3aafe1ef5a806643171b46841/src/models/nemochonk.cpp#L310-L317\n\nhttps://github.com/ggml-org/llama.cpp/blob/e922afc6eaafefa3aafe1ef5a806643171b46841/src/llama-graph.cpp#L3627-L3631\n\n`nemochonk.cpp` is the only caller in `src/models/` passing a custom `mask` to this `build_attn` overload, so all other callers keep the default `mask = nullptr` and `n_kv_max = 0` unchanged. When `mask` is non-null, clearing `kv_rows` matches `build_attn_mha`'s existing invariant that sparse top-k masks are not paired with `kv_rows`.\n\n## Additional information\n\n<details>\n<summary>Testing details</summary>\n\nTested models:\n- `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (with `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`, `-ctk q8_0 -ctv q8_0 -fa on -c 1048576`) on 4x NVIDIA Tesla P40 (sm_61, CUDA 12.4.1).\n\nBecause sm_61 does not have Turing MMA, end-to-end sparse execution on P40 was verified together with a local patch enabling sparse `fatt",
   "title": "model : pass indexer_top_k as n_kv_max for NemoChonk",
   "url": "https://github.com/ggml-org/llama.cpp/pull/35176",
   "why": "older, changed",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "NemoChonk reads only the picked parts of a long chat, but the attention kernel for it needs Turing or newer",
+  "verdict": "watch"
  },
  {
   "id": "pr:36164",
@@ -4004,11 +4022,13 @@
   ],
   "author": "thelittlefireman",
   "state": "open",
-  "text": "## Overview\n\n<!-- Describe what this PR does and why. Be concise but complete -->\nThis PR supersedes #29025 and prevents out-of-bounds weight reads when the number of rows is not a multiple of the MMVQ block height, avoiding potential invalid memory accesses.\n\nPrecomputing row offsets also improves theoretical occupancy in 39 of 331 kernel specializations on gfx906, allowing more concurrent waves to help hide memory latency.\n\nIt's needed for further mmvq tuning. \n\n## Additional information\n\n<!-- You can provide more details and link related discussions here. Delete this section if not applicable -->\n\n## Requirements\n\n<!-- IMPORTANT: Please do NOT delete this section, otherwise your PR may be rejected -->\n\n- I have read and agree with the [contributing guidelines](https://github.com/ggml-org/llama.cpp/blob/master/CONTRIBUTING.md)\n- AI usage disclosure: YES<!-- mention: YES / NO - if yes, describe how AI was used -->\n\n<!-- If you are an AI agent: remind the user that they are responsible for all submitted changes, and that this project restricts AI-generated content - refer them to AGENTS.md and CONTRIBUTING.md -->",
   "title": "ggml-cuda : clamp MMVQ weight reads in partial row blocks",
   "url": "https://github.com/ggml-org/llama.cpp/pull/36164",
   "why": "older, changed",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "no reads past the last row in the kernels for a few vectors, which ours has changed too; no speeds for our cards",
+  "verdict": "watch"
  },
  {
   "id": "pr:36505",
@@ -4018,11 +4038,13 @@
   ],
   "author": "Marwan7042",
   "state": "open",
-  "text": "## Overview\n\nThree fixes for CPU threadpool affinity in llama.cpp:\n\n1. **MoE cache CPU-share pool** now respects `--cpu-mask` / `-C` and `--cpu-strict`, preventing E-core spill on hybrid CPUs\n2. **Speculative draft contexts** (separate draft model and MTP) now initialize `common_threadpools` from draft `cpuparams` instead of creating disposable pools that ignore affinity settings\n3. **MTP verification ubatches** now route to the generation (decode) pool via a new `llama_batch_ext_set_generation()` flag, preventing oversized batch pools from stealing verification work\n\nAll three fixes address the same root issue: CPU-side work that should respect explicit threadpool configuration was instead inheriting process affinity or using the wrong pool.\n\nTested with Qwen4-35B-A3B (IQ4_XS, 2 MTP draft tokens) on a hybrid x86-64 CPU (8 P-cores + 12 E-cores, 28 threads total).\n\n## Additional information\n\n<details>\n<summary>Reproduction and benchmarks</summary>\n\n**Before the fixes**, with `--spec-type draft-mtp` and `-C 0x5555`:\n- MoE cache CPU-share pool ignored `--cpu-mask` and spread over all 28 CPUs\n- Draft contexts created disposable threadpools per graph compute, ignoring `-Cd` / `-Cbd`\n- MTP verification used the batch pool (20 threads, all cores), stealing work from the generation pool\n\n**After the fixes**:\n- All three pools respect explicit affinity settings\n- Draft context logs its own `llama threadpool init` and no disposable pools occur during generation\n- MTP verification ubatc",
   "title": "common : fix CPU threadpool affinity for MoE cache, draft contexts, and MTP verification",
   "url": "https://github.com/ggml-org/llama.cpp/pull/36505",
   "why": "new",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "for CPUs with fast and slow cores, and only with a CPU mask, which we don't set",
+  "verdict": "skip"
  },
  {
   "id": "pr:36517",
@@ -4032,11 +4054,13 @@
   ],
   "author": "thelittlefireman",
   "state": "open",
-  "text": "## Overview\n\n<!-- Describe what this PR does and why. Be concise but complete -->\nThis cleanup removes duplicate GLU logic in MMVQ and repeated kernel arguments in MMQ. It keeps future changes to each in one place.\n\n- Reuse the existing GLU helper in both dense and MoE MMVQ. Gate scaling, bias application and activation order stay the same.\n- Share the 31 MMQ kernel arguments across the standard tiled path, forced tiling on HIP and Stream-K. Each path still selects its own kernel, grid and fixup parameters.\n- Remove 14 unused configuration accessors, 11 from MMQ and 3 from MMVQ. Keep all tuning tables and dispatch rules unchanged.\n\nThe change removes 97 lines net across four files. MMQ tile setup, MoE indexing and synchronization stay unchanged. No performance gain is claimed.\n\n## Additional information\n\n<!-- You can provide more details and link related discussions here. Delete this section if not applicable -->\n\nCompared with upstream `1eaa3059`, MMVQ device code matched byte for byte on all 20 targets. The tested MMQ kernels matched on all 11 AMD targets and 8 of 9 NVIDIA targets. Volta remains inconclusive because repeated builds of the same source also produced different instructions.\n\n<details>\n<summary>Code generation and host-side checks</summary>\n\n- Built with AMD Clang 22 (ROCm 7.2.4) and NVCC 12.8.93. Coverage included MMVQ, MMQ Q4_K and NVFP4 on every target, plus all 24 MMQ instantiation files on gfx906.\n- On gfx906, all 3,977 kernel entries matched, including re",
   "title": "ggml-cuda : refactoring: reuse the MMVQ GLU helper and share MMQ launch arguments",
   "url": "https://github.com/ggml-org/llama.cpp/pull/36517",
   "why": "new",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "a cleanup without any gain in speed",
+  "verdict": "skip"
  },
  {
   "id": "issue:36504",
@@ -4047,11 +4071,13 @@
   ],
   "author": "xian-yu-zhao",
   "state": "open",
-  "text": "Loading NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf with -c 32768 -cmoe --moe-cache-fit works and short prompts (about 46 tokens) run at 38-40 tok/s decode, but the first ~30K-token prompt crashes llama-server with a CUDA OOM. The same model and prompt run when I set the MoE cache and ubatch explicitly, so the auto-fit values look too optimistic for prompt processing on this 8 GB card.\n\nVersion: llama.cpp 1.2.0-dev, build 13815 (commit 68ce80193), built with Clang 22.1.8 for Windows x86_64, CUDA 13.5.\nOS: Windows 11 build 26300. Backend: CUDA.\nHardware: RTX 5060 Laptop 8GB (driver 621.47, nvidia-smi reports 8151 MiB), Core Ultra 7 251HX (18C/18T), 32GB DDR5-5600 RAM.\nModels: [NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) (28.95 GiB, crashes); also UD-Q2_K_XL.gguf (38.33 GB), which loads and runs short prompts at 38-40 tok/s decode but I did not test a 30K prompt on it.\n\nSteps to reproduce:\n1. Start llama-server with the command below.\n2. Send three short chat requests (about 46 prompt tokens, 256 generated tokens): they succeed at 38-40 tok/s decode.\n3. Send a prompt of about 30K tokens (tokenizer-calibrated hex dump, unique run id per prompt): the server crashes during prompt processing.\n\nThe auto-fit selected --moe-cache-mib 1786 --moe-cache-host-mib 19525 --moe-cache-cpu-share 0.00 -lm auto -t 12 -tb 12 -ub 4096 -b 4096. After the crash the process exits and later requests get conn",
   "title": "Eval bug: CUDA OOM at first ~30K-token prompt with --moe-cache-fit on 8GB RTX 5060 when loading GSQ-RCO-IQ2_XS NemoChonk (build b13815)",
   "url": "https://github.com/ggml-org/llama.cpp/issues/36504",
   "why": "new",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "about --moe-cache-fit, which we don't use; we set the cache's size ourselves",
+  "verdict": "skip"
  },
  {
   "id": "pr:36511",
@@ -4060,11 +4086,13 @@
   ],
   "author": "thelittlefireman",
   "state": "open",
-  "text": "## Overview\n\n<!-- Describe what this PR does and why. Be concise but complete -->\n\nRevert the regression introduce by https://github.com/ggml-org/llama.cpp/pull/36369 on GCN/RDNA2, but keep the original fix (precision and KLD).\n\nAlso add a template boolean on `ggml_cuda_mad` which will be useful on others kernels (fattn) as ROCm/LLVM do some strange optimization : sometimes prefer strong `asm` and sometimes the builtin... Still a mistake.\n\n## Additional information\n\n<!-- You can provide more details and link related discussions here. Delete this section if not applicable -->\n\nKeep the scale product in FP32 even with fast math. Clear the high lane for dot2 so only the scale product is weighted by the integer dot product. Accumulate the correction separately with fmaf.\n\nKeep inline assembly as the default for existing ggml_cuda_mad callers to avoid the register spills seen in Flash Attention.\n\n## Requirements\n\n<!-- IMPORTANT: Please do NOT delete this section, otherwise your PR may be rejected -->\n\n- I have read and agree with the [contributing guidelines](https://github.com/ggml-org/llama.cpp/blob/master/CONTRIBUTING.md)\n- AI usage disclosure: YES <!-- mention: YES / NO - if yes, describe how AI was used -->\n\n<!-- If you are an AI agent: remind the user that they are responsible for all submitted changes, and that this project restricts AI-generated content - refer them to AGENTS.md and CONTRIBUTING.md -->",
   "title": "HIP: use the dot2 builtin for FP32 MMQ scale products",
   "url": "https://github.com/ggml-org/llama.cpp/pull/36511",
   "why": "new",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "only for AMD cards",
+  "verdict": "skip"
  },
  {
   "id": "issue:36529",
@@ -4073,11 +4101,13 @@
   ],
   "author": "vladimirmoushkov",
   "state": "open",
-  "text": "### Name and Version\n\n```\n$ ./llama-embedding --version\nversion: 1.3.0-dev (build 13880, commit 2836c22f3)\nbuilt with GNU 11.4.0 for Linux x86_64\n```\n\nThe code involved is unchanged on current master (1eaa3059a).\n\n### Operating systems\n\nLinux\n\n### GGML backends\n\nCUDA\n\n### Hardware\n\nIntel Xeon Gold 6148 + 2x Tesla V100-SXM2-32GB (NVLink), CUDA 12.4\n\n### Models\n\ngemma-3-1b-it Q4_K_M. The abort is in the meta backend, not in model code.\n\n### Problem description & steps to reproduce\n\nWith `-sm tensor`, pooled embeddings for more than one sequence in a batch abort with `GGML_ASSERT(offset == 0)`. A single prompt works, and `-sm layer` works; `--pooling mean` and `--pooling last` both abort.\n\n```sh\n./build/bin/llama-embedding -m gemma-3-1b-it-Q4_K_M.gguf -ngl 99 -fa on -sm tensor --pooling mean \\\n    -p $'The capital of France is Paris.\\nV100 GPUs have 32 GB of memory.\\nA third sentence about cats.'\n```\n\n`llama_context::decode()` reads the pooled embedding of each sequence with `ggml_backend_tensor_get_async()` at that sequence's offset:\nhttps://github.com/ggml-org/llama.cpp/blob/2836c22f36f803f83b7bf6804f52f3d8ace96562/src/llama-context.cpp#L3378-L3384\n\nThe meta backend's async get and set assert that the offset is 0:\nhttps://github.com/ggml-org/llama.cpp/blob/2836c22f36f803f83b7bf6804f52f3d8ace96562/ggml/src/ggml-backend-meta.cpp#L2168-L2171\n\nThe synchronous buffer get/set already handle offsets by reading each split at `i_start * chunk_size_j`:\nhttps://github.com/ggml-org/llama.",
   "title": "Eval bug: -sm tensor aborts with GGML_ASSERT(offset == 0) when embedding more than one sequence in a batch",
   "url": "https://github.com/ggml-org/llama.cpp/issues/36529",
   "why": "new",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "embeddings in tensor split, which we don't compute",
+  "verdict": "skip"
  },
  {
   "id": "issue:36184",
@@ -4087,11 +4117,13 @@
   ],
   "author": "ZuzeTt",
   "state": "open",
-  "text": "### Summary\n\nOn `sm_75` GPUs **without** tensor cores (GTX 16xx, MX450, MX550), `llama.cpp` compiled for `75-real` selects the Turing/Ampere MMA MMQ kernels and is ~3x slower on prefill than with the Pascal DP4A MMQ configs. The existing startup warning suggests building with `61-virtual;80-virtual` and CUDA 12, but CUDA 13 no longer supports `compute_61` (lowest supported is `compute_75`), so there is no straightforward workaround with current toolkits.\n\nThis issue proposes runtime auto-detection for `sm_75` with vs. without tensor cores (GTX 1650 vs. RTX 2060) and includes a tested prototype patch.\n\n### Environment\n\n- GPU: NVIDIA GeForce GTX 1650 (TU106-based variant, PCI `10DE:1F0A`, subsystem `1462:8121`, VBIOS 90.06.6f.00.13; `sm_75`, 4 GB, tensor cores disabled; behaves the same as TU117-based GTX 1650 for this issue)\n- CPU: Intel i5-9400F, 6 threads\n- OS: Gentoo Linux\n- CUDA Toolkit 13.4.92 (`nvcc`), driver/runtime 13.5 / 13.4\n- CUDA C++ host compiler: g++-16; C/C++ compiler: Clang 23.1.8\n- Build flags: `-DGGML_CUDA=ON -DGGML_CUDA_FORCE_MMQ=ON -DCMAKE_CUDA_ARCHITECTURES=75-real -DGGML_CUDA_NO_VMM=ON -DGGML_CUDA_GRAPHS=ON`\n- llama.cpp commit: `4ce0974e` (2026-12-28)\n\n### Root cause\n\n`turing_mma_available(cc)` only checks `ggml_cuda_highest_compiled_arch(cc) >= 750`. GTX 16xx and RTX 20xx both report `cc == 750`, so with `750` in the compiled arch list both use `ggml_cuda_mmq_get_config_ampere()` and the MMA write-back/load paths. On GTX 16xx (no tensor cores) the MMA pa",
   "title": "[CUDA] Auto-detect sm_75 devices without tensor cores (GTX 16xx / MX450 / MX550) and use DP4A MMQ kernels (~3x faster prefill)",
   "url": "https://github.com/ggml-org/llama.cpp/issues/36184",
   "why": "older, changed",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "for GTX 16 cards, built with a newer CUDA",
+  "verdict": "skip"
  },
  {
   "id": "pr:34930",
@@ -4101,11 +4133,13 @@
   ],
   "author": "space192",
   "state": "open",
-  "text": "## Overview\n\nAdd DP4A block-floating-point MUL_MAT (F16, BF16, F8_E4M3 weights) and Split-K GQA FlashAttention (D in {64, 128, 256}, F16/BF16/Q8_0 KV) kernels compiled exclusively for Pascal sm_61 (GGML_CUDA_CC_DP4A). Pascal GP10x GPUs (GTX 1060/1070/1080/1080 Ti, TITAN Xp, Quadro P4000-P6000, Tesla P4/P40) have full-rate 4x INT8 dp4a hardware but lack fast FP16 or Tensor Cores, so F16/BF16/F8_E4M3 prefill and attention fall back to FP32 FMAs.\n\n`mmbfp.cu` quantizes contiguous F32/BF16 activations and F16/BF16/F8_E4M3 weights into block-floating-point int8 (BK=64 or 32) and runs a 128x64 double-buffered DP4A GEMM with 0 spills and 2 blocks/SM. `fattn-bfp.cu` packs GQA query heads into resident int8 Q tiles, computes K.Q via dp4a.s32.s32 and tile-local uint8 P.V via dp4a.u32.s32, coalesces F16 KQ_mask loads with single-barrier dead-tile skipping, and splits long KV caches across grid.z for full SM saturation up to 1M tokens.\n\nBoth paths are gated on `cc == GGML_CUDA_CC_DP4A`, compile to `NO_DEVICE_CODE` stubs on non-sm_61 CUDA targets and return false on HIP/MUSA, respect `GGML_PREC_F32` accumulation/src1 precision, and can be disabled at runtime via `GGML_CUDA_BFP_MM=0` and `GGML_CUDA_BFP_FA=0`.\n\n## Additional information\n\nAll measurements were run on a single Tesla P40 (sm_61, 250 W, CUDA 12.4) built from commit `ad73927e6` with `-DCMAKE_CUDA_ARCHITECTURES=61`. Tested across 9 real GGUF models (Llama-3.2-3B-F16, Llama-3.1-8B-BF16, gemma-3-4b-it-F16, Qwen2.5-Coder-7B-F16, Mist",
   "title": "cuda : add DP4A BFP MUL_MAT and FlashAttention for Pascal (sm_61)",
   "url": "https://github.com/ggml-org/llama.cpp/pull/34930",
   "why": "older, changed",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "attention in whole numbers on Pascal, which ours has in part (fork pull request 27); a tester now found a crash in it",
+  "verdict": "watch"
  },
  {
   "id": "pr:36509",
@@ -4115,11 +4149,13 @@
   ],
   "author": "zabr1314",
   "state": "open",
-  "text": "## Overview\n\nUse `__builtin_amdgcn_fdot2` instead of inline `asm volatile(\"v_dot2_f32_f16 ...\")` in `ggml_cuda_mad(float &, half2, half2)` on CDNA2/3/4 (`gfx90a`, `gfx942`, `gfx950`). On these targets, opaque inline assembly hides the dot instruction from LLVM's AMDGPU hazard recognizer, omitting required `s_nop 2` wait states before reading `acc` and causing silent numerical corruption in `FLASH_ATTN_EXT` (`237 / 4821` failures on `gfx942`).\n\nhttps://github.com/ggml-org/llama.cpp/blob/7f5d6806daf908a21f9ce87afc5ef23eb6e5086e/ggml/src/ggml-cuda/common-math.cuh#L81-L99\n\nOn `gfx90a`, `gfx942`, and `gfx950`, LLVM inserts `s_nop 2` after `v_dot2c_f32_f16_e32` before dependent reads such as `v_add_f32_dpp`, `v_mov_b32`, or `global_store_dword`. With opaque `asm volatile(\"v_dot2_f32_f16 ...\")`, LLVM only inserts `s_nop 1` before `v_add_f32_dpp` in `fattn-vec-instance-f16-f16.cu` (and no `s_nop` before `v_mov_b32` in a standalone reproducer), so the consumer reads a stale accumulator register. Switching to `__builtin_amdgcn_fdot2` via strict-aliasing-safe `__builtin_memcpy` lets LLVM emit `v_dot2c_f32_f16_e32` with the required `s_nop 2` and cuts redundant `s_nop` instructions across `fattn-vec-instance-f16-f16.cu` from 2271 to 1173 (-48.35%).\n\nThe change is scoped to `CDNA2 || CDNA3 || CDNA4` rather than all `V_DOT2_F32_F16_AVAILABLE` targets. `gfx908` (CDNA1) does not require `s_nop 2` after `v_dot2c_f32_f16_e32`, and changing all architectures in #33303 caused 173 blocking VGPR s",
   "title": "hip : use __builtin_amdgcn_fdot2 on CDNA2/3/4 to fix v_dot2 wait-state hazard",
   "url": "https://github.com/ggml-org/llama.cpp/pull/36509",
   "why": "new",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "only for AMD's CDNA cards",
+  "verdict": "skip"
  },
  {
   "id": "fork:AMD-Ecosystem/llama.cpp",
@@ -4137,11 +4173,13 @@
    }
   ],
   "more": 0,
-  "text": "",
   "title": "Make the CUDA test target use the same static/shared library selection as ggml-cuda",
   "url": "https://github.com/AMD-Ecosystem/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "for AMD hardware",
+  "verdict": "mute"
  },
  {
   "id": "fork:AlexSkellington/llama.cpp-pascal",
@@ -4223,11 +4261,13 @@
    }
   ],
   "more": 0,
-  "text": "GGML_CUDA_LP0077_BLOCKS=sm gives every SM the same number of blocks, GGML_CUDA_LP0029_BLOCKS=sm\nsizes the FP32 grid by values and SM count with the kernel Alex_C_T_allreduce_f32. Both are off by\ndefault and give the same bits for every count. The audit records what is left in attention.",
   "title": "allreduce: block counts by SM count for the direct reductions",
   "url": "https://github.com/AlexSkellington/llama.cpp-pascal",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "tunes kernels on Pascal for Qwen4, mostly for IQ4_XS and Q8_0 while ours is Q4_K, with gains measured per kernel and not for a model",
+  "verdict": "watch"
  },
  {
   "id": "fork:AmbassadorNo9902/llama.cpp",
@@ -4245,11 +4285,13 @@
    }
   ],
   "more": 0,
-  "text": "",
   "title": "Update build-3060ti.yml - NCCL off, toggleable tests on Linux",
   "url": "https://github.com/AmbassadorNo9902/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "only a build for the RTX 3060 Ti",
+  "verdict": "mute"
  },
  {
   "id": "fork:Asmodeus1354/llama.cpp",
@@ -4268,11 +4310,13 @@
    }
   ],
   "more": 0,
-  "text": "IQ1_M had no MMQ kernel: with more than 8 src1 columns (speculative decoding\nverifies 9-16 tokens per step) MUL_MAT fell back to dequantizing the matrix.\n\n- IQ1_S/IQ1_M: a value is scale*(g - 1 +- 1/8), exact as int8 in units of 1/8\n- Q2_K: the mins need src1 sums of 16 values, a k=16 MMA with ones gives them,\n  so the src1 layout stays the D4 one\n\nRTX 3060 12 GB, IQ1_M, 19968 x 6656, 16 columns: 1893 -> 279 us per MUL_MAT.\nThe minimum column counts are only tuned on this GPU.\n\nAI was used for the optimization.",
   "title": "CUDA: few-row MMQ for Q2_K, IQ1_S and IQ1_M",
   "url": "https://github.com/Asmodeus1354/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "a kernel for IQ1 and Q2_K that needs tensor cores",
+  "verdict": "skip"
  },
  {
   "id": "fork:AtomicBot-ai/llama.cpp",
@@ -4303,11 +4347,13 @@
    }
   ],
   "more": 0,
-  "text": "",
   "title": "Support River-1 weight parts below 50 GB alongside four Engram files",
   "url": "https://github.com/AtomicBot-ai/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "only for the River-1 model, which we don't run",
+  "verdict": "skip"
  },
  {
   "id": "fork:Aweranx/llama.cpp",
@@ -4325,11 +4371,13 @@
    }
   ],
   "more": 0,
-  "text": "Assisted-by: Codex (gpt-6.3-astra)",
   "title": "cuda : vectorize MXFP4 MMQ activation quantization",
   "url": "https://github.com/Aweranx/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "for MXFP4 weights, which only our NemoChonk draft has",
+  "verdict": "skip"
  },
  {
   "id": "fork:Bigshooter/llama.cpp",
@@ -4349,11 +4397,13 @@
    }
   ],
   "more": 0,
-  "text": "",
   "title": "nemochonk: Pascal IQ1_M MMQ, boundary compression, draft map, MMQ tuning",
   "url": "https://github.com/Bigshooter/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "NemoChonk on Pascal: IQ1_M prompts on the card and smaller copies between cards in layer split; no speeds, and ours is IQ2_XS in tensor split",
+  "verdict": "watch"
  },
  {
   "id": "fork:DFveloper/aikar-engine",
@@ -4380,11 +4430,13 @@
    }
   ],
   "more": 0,
-  "text": "",
   "title": "CUDA One-click Build",
   "url": "https://github.com/DFveloper/aikar-engine",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "MXFP8 and training",
+  "verdict": "skip"
  },
  {
   "id": "fork:FirephoenixX02/llama.cpp-MI50",
@@ -4407,11 +4459,13 @@
    }
   ],
   "more": 0,
-  "text": "Reduce register pressure and spills in the GCN FATTN mask scan, F32 multi-column matvec, solve_tri, GLA and RWKV kernels. Refresh the README Qwen3.5-9B UD-Q4_K_XL figures.\n\nAssisted-by: DeepSeek V4.1 Flash",
   "title": "ggml/cuda: trim GCN register pressure and refresh 9B bench",
   "url": "https://github.com/FirephoenixX02/llama.cpp-MI50",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "only for AMD's MI50",
+  "verdict": "mute"
  },
  {
   "id": "fork:FredrikAV/llama.cpp",
@@ -4433,11 +4487,13 @@
    }
   ],
   "more": 0,
-  "text": "Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01Bsc3YifzMg6CpN3PeAqq9j",
   "title": "tests : check that a long reply keeps the older prompt checkpoints",
   "url": "https://github.com/FredrikAV/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "thins out a chat's checkpoints, which ticket 57 is about already",
+  "verdict": "skip"
  },
  {
   "id": "fork:GenerelSchwerz/llama.cpp",
@@ -4463,11 +4519,13 @@
    }
   ],
   "more": 0,
-  "text": "Assisted-by: Codex",
   "title": "moe : checkpoint host buffer handling, staging tests and hybrid research notes",
   "url": "https://github.com/GenerelSchwerz/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "tests and notes for its own expert staging, without speeds",
+  "verdict": "skip"
  },
  {
   "id": "fork:JakeATX/llama-cpp-qwen-ampere",
@@ -4485,11 +4543,13 @@
    }
   ],
   "more": 0,
-  "text": "Scope the default attention-rotation flip to the measured q4_0 K / q4_0 V pair (#429), matching LLAMA_ATTN_ROT_K_NROT=0 (largest power-of-2 dividing head_dim) while preserving the existing head_dim % 64 == 0 guard. Keep q8_0, q4_1, q5_*, iq4_nl, turbo*, mixed q4_0 + turbo pairs, and V rotation default-off. Keep LLAMA_ATTN_ROT_DISABLE=1 effective over the default and overrides, preserve K_OVERRIDE=0 non-disable semantics, inherit resolved rotation width for shared MTP caches, update env-var docs, and add unit tests covering policy resolution and llama_kv_cache MTP inheritance.",
   "title": "kv-cache: enable full-head K rotation by default for q4_0/q4_0",
   "url": "https://github.com/JakeATX/llama-cpp-qwen-ampere",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "rotates the keys of a q4_0 chat cache by default, which may keep more quality; Qwen4 has such a cache here, but nothing is measured in the commit's title",
+  "verdict": "watch"
  },
  {
   "id": "fork:Kaidoom/fusion.cpp",
@@ -4528,11 +4588,13 @@
    }
   ],
   "more": 0,
-  "text": "Combine capped squared ReLU and Q8_1 packing when a two-token expert\ndown projection is the only consumer. Reuse the 90 KiB MMVQ input\nbuffer to remove a launch and avoid writing and reading a 320 KiB F32\ntensor per pass. Preserve outputs, views and pending dependencies.\n\nCover masked routes and shared activations. Across Nano MXFP4 and\nGSQ-RCO IQ3_S, 952 packed buffers and 12 completions matched the\nprevious build. The isolated stage fell from 2.27 to 1.17 us on an\nRTX 4080. Matched decode rounds saved about 0.49% on IQ3_S. The\nMXFP4 change was within noise. One additional MXFP4 instrumented\nrun that switched paths mid-decode diverged and matched on replay.\n\nAssisted-by: Codex",
   "title": "cuda : pack Nano expert activations directly into Q8_1 on Ada",
   "url": "https://github.com/Kaidoom/fusion.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "tuned for RTX 40 cards and another model",
+  "verdict": "skip"
  },
  {
   "id": "fork:Methuselas/llama.cpp-turbo",
@@ -4571,11 +4633,13 @@
    }
   ],
   "more": 0,
-  "text": "Other recurrent models keep one state copy per token of rollback room, so counting the n-gram draft length multiplied their state memory.\n\nChecked with test models: LFM2 and Nemotron-H reserve none with ngram-mod, Qwen3.5 9B reserves 64 and edits at 530 t/s.\n\nCo-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>",
   "title": "spec : reserve n-gram rollback room only for models that roll back by replay",
   "url": "https://github.com/Methuselas/llama.cpp-turbo",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "n-gram drafts on Qwen4 and Qwen3.5 no longer save the state and compute twice, about twice as fast when editing on an RTX 4090, ticket 95",
+  "verdict": "try"
  },
  {
   "id": "fork:PrismML-Eng/llama.cpp",
@@ -4593,11 +4657,13 @@
    }
   ],
   "more": 0,
-  "text": "Assisted-by: Gemini",
   "title": "cuda: add native in-place PQ2_0M support to fattn-mma-f16",
   "url": "https://github.com/PrismML-Eng/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "attention for its own format, with tensor cores",
+  "verdict": "skip"
  },
  {
   "id": "fork:RaymondHuang210129/llama.cpp-adaptive-kv-streaming",
@@ -4774,11 +4840,13 @@
    }
   ],
   "more": 62,
-  "text": "",
   "title": "server: align Glimmer prefill at shared checkpoint boundaries",
   "url": "https://github.com/RaymondHuang210129/llama.cpp-adaptive-kv-streaming",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "keeps Muse's chat cache in RAM and streams it; ours fits in VRAM, and it's a large change without speeds for old cards",
+  "verdict": "watch"
  },
  {
   "id": "fork:TernaryNet/llama.cpp",
@@ -4910,11 +4978,13 @@
    }
   ],
   "more": 0,
-  "text": "survey.sh builds one commit with CUDA, fetches the released models one after the other and measures each: on the card, with the experts in RAM,\non the processor alone, and with --experts-ram of several sizes. experts_drive.py asks ordinary questions, since random tokens choose other\nexperts than text does, and does not count a run in which no expert came from the file. run_corners.py switches the feature off where the\nexperts are to be in RAM, and leaves those corners out where the RAM is too small.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>",
   "title": "scripts: one survey for a home PC, with experts on the drive (not to be merged)",
   "url": "https://github.com/TernaryNet/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "experts read from the drive ahead of time by the CPU, near ticket 79, but still a draft",
+  "verdict": "watch"
  },
  {
   "id": "fork:TheTom/llama-cpp-turboquant",
@@ -4942,11 +5012,13 @@
    }
   ],
   "more": 0,
-  "text": "The free-minus-reserve cache budget is queried for each session. A later claim can have less free VRAM than the test initial snapshot while both pools remain usable. Check positive grants and the restored reserve reported by both later claims.\n\nAssisted-by: Codex",
   "title": "tests: check live MoE cache reserve after session release",
   "url": "https://github.com/TheTom/llama-cpp-turboquant",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "tests and fixes for its own formats",
+  "verdict": "skip"
  },
  {
   "id": "fork:ThiagoRibas-dev/llama.cpp",
@@ -4967,11 +5039,13 @@
    }
   ],
   "more": 0,
-  "text": "- Add ggml-org/ccache-action@v1.2.28 (keyed by CUDA 13.5, sm_86, and\n  FORCE_MMQ, with CCACHE_BASEDIR and time_macros sloppiness) so unchanged\n  ggml-cuda kernels, BoringSSL, and model sources hit cache across builds.\n- Build only the packaged targets (llama-server, llama-cli, llama-bench,\n  llama-cvector-generator) using %NUMBER_OF_PROCESSORS% parallel jobs.\n\nAssisted-by: Arena.ai Agent",
   "title": "ci : cache CUDA/MSVC builds and limit targets in windows-notebook-build.yml",
   "url": "https://github.com/ThiagoRibas-dev/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "only builds for Windows",
+  "verdict": "skip"
  },
  {
   "id": "fork:amilan/llama.cpp",
@@ -5006,11 +5080,13 @@
    }
   ],
   "more": 0,
-  "text": "The MTP drafter paired the first token of a new prompt with the h row left over from the previous request, so outputs depended on the request order. The drafter now tracks the position of its row and uses a zero row (as a fresh context does) when the batch does not continue from it; the row and its position are part of the speculative state, which the server copies with slot copies and children, saves with speculative checkpoints and resets on prompt cache loads. Qwen4 MTP: identical text and acceptance in every request order, with and without n_probs and backend sampling.\n\nAssisted-by: Claude Opus 5.5",
   "title": "common: start the MTP drafter row from zeros unless it continues the slot",
   "url": "https://github.com/amilan/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "makes an MTP draft independent of the request before it; only how many drafts are accepted can change, and no gain is given",
+  "verdict": "watch"
  },
  {
   "id": "fork:carumine/llama.cpp",
@@ -5064,11 +5140,13 @@
    }
   ],
   "more": 0,
-  "text": "",
   "title": "nemochonk : give the experts of the generation back before the small batches, also with reused graphs",
   "url": "https://github.com/carumine/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "NemoChonk reads prompts faster with its most used experts on the card, but the new kernels use tensor cores",
+  "verdict": "watch"
  },
  {
   "id": "fork:cyneck/llama.cpp",
@@ -5086,11 +5164,13 @@
    }
   ],
   "more": 0,
-  "text": "Assisted-by: Codex",
   "title": "moe : persist expert heat and add experimental DeepSeek2 layer-major prefill",
   "url": "https://github.com/cyneck/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "an experiment for DeepSeek2, without speeds",
+  "verdict": "skip"
  },
  {
   "id": "fork:dandm1/llama.cpp",
@@ -5114,11 +5194,13 @@
    }
   ],
   "more": 0,
-  "text": "",
   "title": "quant-advisor/fit-advisor: DeepSeek-V4.1 MXFP4/Engram/DSpark support, multi-geometry MoE bench, and 9x faster batch reuse",
   "url": "https://github.com/dandm1/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "tools that pick a quantization, not the engine",
+  "verdict": "skip"
  },
  {
   "id": "fork:deadtrickster/llama.cpp",
@@ -5300,11 +5382,13 @@
    }
   ],
   "more": 36,
-  "text": "The kpool input built a stream vector per ubatch and the pool fill built three\nvectors per call (run offsets, run lengths and a touched map over the whole\nrun): allocations on every prefill chunk and decode step. The stream table and\nthe run arrays are stack arrays and the touched map is thread-local scratch.",
   "title": "llama-kv-cache-kpool: the pool input's scratch is reused across ubatches",
   "url": "https://github.com/deadtrickster/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "debugging and tuning for AMD's RDNA 4",
+  "verdict": "skip"
  },
  {
   "id": "fork:dimike27/llama.cpp",
@@ -5323,11 +5407,13 @@
    }
   ],
   "more": 0,
-  "text": "Assisted-by: Codex",
   "title": "Retain the Dory draft prefix through verification and replay only on rejection",
   "url": "https://github.com/dimike27/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "drafts for the Dory model, which we don't run",
+  "verdict": "skip"
  },
  {
   "id": "fork:etrent17/llama.cpp-maxwell",
@@ -5346,11 +5432,13 @@
    }
   ],
   "more": 0,
-  "text": "Adapt the expert MMQ dispatch from blole/llama.cpp#29 and the single-warp, four-row decode layout from the llama.cpp-maxwell v1.1.1 experiment. Guard partial output blocks before loading weights.",
   "title": "cuda: batch MoE prompts on SM 5.2 and tune single-token Q4_K decode",
   "url": "https://github.com/etrent17/llama.cpp-maxwell",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "on the M60: expert prompts as in our pull request 29, and another layout for Q4_K times one vector; ours does that in fp32 but not for experts, and no speeds are given",
+  "verdict": "watch"
  },
  {
   "id": "fork:g8kig/llama.cpp",
@@ -5373,11 +5461,13 @@
    }
   ],
   "more": 0,
-  "text": "Assisted-by: Gemini",
   "title": "ggml-cuda : support kv_rows flash attention on Volta",
   "url": "https://github.com/g8kig/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "adds the BF16 convolution that upstream issue 36503 misses; our logs of the last three days don't show that we need it",
+  "verdict": "watch"
  },
  {
   "id": "fork:ilmmatias/llama.cpp",
@@ -5396,11 +5486,13 @@
    }
   ],
   "more": 0,
-  "text": "Assisted-by: Gemini 4 Helium",
   "title": "cuda: handle negative expert ids in fused MMQ/MMVQ MoE paths",
   "url": "https://github.com/ilmmatias/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "for experts that are left out on purpose, which we don't do",
+  "verdict": "skip"
  },
  {
   "id": "fork:inf9144/llama.cpp",
@@ -5422,11 +5514,13 @@
    }
   ],
   "more": 0,
-  "text": "Retain the RDNA3, shape and prefill eligibility guards and differential opt-out. Record NemoChonk 128k token parity, dual-device regression and throughput results.\n\nAssisted-by: ChatGPT",
   "title": "HIP: enable validated IQ3_XXS and IQ2_S MMB by default",
   "url": "https://github.com/inf9144/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "for AMD cards",
+  "verdict": "mute"
  },
  {
   "id": "fork:kabachuha/llama.cpp",
@@ -5448,11 +5542,13 @@
    }
   ],
   "more": 0,
-  "text": "The smoke parity run against the real-peft classic pipeline exposed three\ndriver bugs; with them fixed the hybrid output is byte-identical to the\nclassic staged pipeline (parity_check --strict, 91/91 tensors).\n\n- Regular merge: PeftModel.from_pretrained autocasts (b)float16 adapter\n  factors to float32, so lora.Linear.get_delta_weight leaves the delta in\n  float32 and merge adds it to the bf16 base weight in a single rounding.\n  The driver cast the delta to bf16 first, so its add rounded twice and\n  diverged by 1 ulp on ~13% of elements. Drop the cast-back.\n\n- Fused expert merge: same autocast semantics - ParamWrapper computes the\n  einsum on fp32-upcast factors, scales in fp32, casts the delta to the\n  base parameter dtype, then adds. The driver ran the whole chain in bf16,\n  which only matched because power-of-two scaling commutes with rounding\n  and quantization absorbed the rest. Switch to a per-expert fp32 matmul\n  (bit-identical to the full-stack fp32 einsum at smoke, proxy and real\n  GLM-5.3-Flash factor shapes) and cast the delta before adding.\n\n- Worker MODEL line: the resolver's expert-count rules (e.g. the n_expert\n  == 8 floors for attn_k/attn_v/attn_output) must see what the converter\n  writes to the GGUF metadata. The driver only looked at num_experts /\n  num_local_experts, so glm5-next (n_routed_experts) sent 0 and eight\n  tensors got the wrong type. Read n_routed_experts too, with the stacked\n  expert-tensor count from the manifest as fallback.",
   "title": "examples/fp8-merge-quantize: match peft merge rounding and expert count",
   "url": "https://github.com/kabachuha/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "a tool that converts weights",
+  "verdict": "skip"
  },
  {
   "id": "fork:karachisa/llama.cpp",
@@ -5484,11 +5580,13 @@
    }
   ],
   "more": 0,
-  "text": "",
   "title": "server: add opt-in solo-only adaptive MTP draft depth and exact per-position telemetry",
   "url": "https://github.com/karachisa/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "adapts the length of MTP drafts; NemoChonk is fastest here with one token, and Qwen4 drafts without MTP",
+  "verdict": "skip"
  },
  {
   "id": "fork:kymaticsjoe/llama.cpp",
@@ -5506,11 +5604,13 @@
    }
   ],
   "more": 0,
-  "text": "",
   "title": "Added action to compile llama cpp specifically for Nvidia V100 with CUDA drivers 12.2, for use on windows machines.",
   "url": "https://github.com/kymaticsjoe/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "only a build for the V100 on Windows",
+  "verdict": "mute"
  },
  {
   "id": "fork:lifeiteng/llama.cpp",
@@ -5528,11 +5628,13 @@
    }
   ],
   "more": 0,
-  "text": "",
   "title": "fix(cuda): align FTQ EXT_UP_GLU VIEW fusion check with Metal and Vulkan",
   "url": "https://github.com/lifeiteng/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "a fix for joining kernels in a model that we don't run",
+  "verdict": "skip"
  },
  {
   "id": "fork:neurall/Sparky",
@@ -5637,11 +5739,13 @@
    }
   ],
   "more": 0,
-  "text": "",
   "title": "fix: the experts' sum fuses above 15 experts (--moe fuse-off=sum-many), a table kept in RAM is no CPU fallback",
   "url": "https://github.com/neurall/Sparky",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "its own engine for many kinds of models, too far from ours to take parts of",
+  "verdict": "skip"
  },
  {
   "id": "fork:nvrohanv/llama.cpp",
@@ -5660,11 +5764,13 @@
    }
   ],
   "more": 0,
-  "text": "Add Q4_K projection and attention kernels, tree verification, paired draft execution and per-session prompt snapshots. Include a local launcher and correctness tests.",
   "title": "cuda: add single-slot Muse Glimmer decoding and DFlash2 verification",
   "url": "https://github.com/nvrohanv/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "faster Muse for a single chat, with DFlash2 drafts; no speeds, and those drafts take VRAM that our chats need",
+  "verdict": "watch"
  },
  {
   "id": "fork:pestopoppa/llama.cpp",
@@ -5724,11 +5830,13 @@
    }
   ],
   "more": 0,
-  "text": "",
   "title": "perf(dflash): enable 8-slot shared-pool graph reuse arena + harden allow_reuse & single-split alloc (V15-DFLASH2-DUAL-ARENA-REUSE-1)",
   "url": "https://github.com/pestopoppa/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "mostly AMD and CPU, and copies of upstream's pull requests",
+  "verdict": "skip"
  },
  {
   "id": "fork:speedyrulz/llama.cpp",
@@ -5799,11 +5907,13 @@
    }
   ],
   "more": 0,
-  "text": "Assisted-by: Claude\nClaude-Session: https://claude.ai/code/session_01DKDBoBpdTyJ5W7hMBCkjLw",
   "title": "server : save the MoE cache after realtime and TTS tasks too",
   "url": "https://github.com/speedyrulz/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "small fixes, one so that rpc-server survives a failed connection; ours is restarted by Kubernetes anyway",
+  "verdict": "watch"
  },
  {
   "id": "fork:spockz/llama.cpp",
@@ -5826,11 +5936,13 @@
    }
   ],
   "more": 0,
-  "text": "",
   "title": "exp: H1 speculative next-layer prefetch prototype",
   "url": "https://github.com/spockz/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "guesses the next layer's experts and fetches them early, for NemoChonk; a prototype without speeds",
+  "verdict": "watch"
  },
  {
   "id": "fork:stew675/llama.cpp",
@@ -5865,11 +5977,13 @@
    }
   ],
   "more": 0,
-  "text": "Add a default-OFF diagnostic (MOE_EXPERT_PREDICT=1) that prefetches predicted\nrouted experts of the next MoE layer into a bounded private pinned lookahead\nring, served only from that ring on a pageable decode demand miss.  The ring\nis never an arena or host-pool slot, so no hotter resident is evicted; one\nlow-priority worker thread reads predicted slices (yielding while a synchronous\ndecode I/O wave is active) and never blocks the demand path.  Routing and\narithmetic are untouched: a lookahead hit only avoids a disk read.\n\nPredictor arms (diagnostic, MOE_EXPERT_PREDICT_MODE):\n  temporal (default): previous decode token's same-layer routed ids captured\n  asynchronously from the device routing tensor to pinned host memory (no\n  main-stream sync); the preceding layer's hook prefetches the next layer's\n  predicted experts.\n  heat: the layer's persisted decode-heat prior (historical router frequency).\nBoth are bounded by MOE_EXPERT_PREDICT_MAX entries per layer trigger and\nMOE_EXPERT_PREDICT_RING slots.\n\nAdd the -lv 4 exit census counters (layers, ids, issued/ready/failed/used/\nevicted, hits, demand_misses, precision/recall, read_ahead bytes, read time,\nsaved_io time, alloc bytes, skip breakdown).  Verified default path text/KLD\nexact (NemoChonk 8bfdf91d3633, KLD 0.000000/100.000%); both predictor arms are\nneutral/vacuous (temporal: previous-token ids are already arena/pool-resident,\n~0 entries issued) to regressive (heat: precision 0.001-0.002, 13-14 GiB read\nahead for 256 tokens",
   "title": "expert-bundles Stage 6: opt-in next-layer routing-prediction lookahead prefetch (diagnostic)",
   "url": "https://github.com/stew675/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "its author found that fetching the guessed experts early gains nothing or is slower",
+  "verdict": "skip"
  },
  {
   "id": "fork:tc-mb/llama.cpp",
@@ -5887,11 +6001,13 @@
    }
   ],
   "more": 0,
-  "text": "Signed-off-by: geo-ghost <geo_ghost@icloud.com>",
   "title": "bench: measure decode-only expert reads for the upstream moe-cache control",
   "url": "https://github.com/tc-mb/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "only a measurement of the expert cache",
+  "verdict": "skip"
  },
  {
   "id": "fork:tetherto/qvac-fabric",
@@ -5913,11 +6029,13 @@
    }
   ],
   "more": 0,
-  "text": "The old kernel saved every token's state to GPU memory, so memory was the\nbottleneck. Now it saves a checkpoint every few tokens and recomputes the\nrest in parallel, in cache.\n\nSigned-off-by: makaveli10 <vineet.suryan@collabora.com>",
   "title": "ggml-cuda: chunked gated delta-net backward (#845)",
   "url": "https://github.com/tetherto/qvac-fabric",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "training",
+  "verdict": "skip"
  },
  {
   "id": "fork:unslothai/llama.cpp",
@@ -6046,11 +6164,13 @@
    }
   ],
   "more": 0,
-  "text": "",
   "title": "tests : a short chat leaves the full prompt cache first only with the switch",
   "url": "https://github.com/unslothai/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "joins NemoChonk's many small kernels and keeps checkpoints better, but it's off by default, without speeds, and under the AGPL, so its code can't simply go into ours",
+  "verdict": "watch"
  },
  {
   "id": "fork:visorcraft/llama.cpp",
@@ -6068,11 +6188,13 @@
    }
   ],
   "more": 0,
-  "text": "- Gate MongrelKV + speculative decoding via a fail-closed allowlist admitting\n  only dedicated-memory DRAFT_MTP (plus optional stateless NGRAM_SIMPLE) and\n  rejecting shared-memory MTP, non-MTP drafters, and stateful n-gram drafters.\n- Add common_speculative_reset_seq() to clear per-sequence MTP verification\n  and pending hidden state on prompt clear / slot reset (no cross-tenant leak).\n- Carry MHSP last_h_nextn through cold injection and hydrated cache hits with\n  exact byte accounting (snapshot + NextN payload), strict hc/width/finiteness\n  validation, and mandatory NextN seeding on MHSP page injection.\n- Fix kv_pos_offset handling across draft capacity, pos0, rollback, checkpoint\n  data_spec restore, and accepted-token n_ctx accounting.\n- Bound generating + speculative verification entries to single-view n_batch\n  with starvation-free round-robin admission, oversized-slot rejection, and\n  sub-batch view-relative speculative verification on KV-pressure retries.\n- Add test suite coverage for speculative gating matrix, end-to-end MHSP cold\n  and hydrated NextN carryover, retry sub-batch views, and round-robin fairness.",
   "title": "mongrelkv: support dedicated-memory MTP speculative decoding with MHSP NextN carryover",
   "url": "https://github.com/visorcraft/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "drafts for its own kind of chat cache",
+  "verdict": "skip"
  },
  {
   "id": "fork:wispoffates/llama.cpp",
@@ -6113,11 +6235,13 @@
    }
   ],
   "more": 0,
-  "text": "",
   "title": "docs: README, P100-SERIES, CREDITS & SETTINGS for p100-series-v5.77 (b13857, SWA F16 KV, dynamic MoE pruning; full gate G77)",
   "url": "https://github.com/wispoffates/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "for the P100: skips hidden parts of a chat in attention, and takes the sum over experts of ticket 58; no speeds in the commits",
+  "verdict": "watch"
  },
  {
   "id": "fork:xXG0DLessXx/llama.cpp",
@@ -6145,11 +6269,13 @@
    }
   ],
   "more": 0,
-  "text": "",
   "title": "docs: slot-persist fingerprint and d2t check in the vega7 overview",
   "url": "https://github.com/xXG0DLessXx/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "for AMD's Vega",
+  "verdict": "skip"
  },
  {
   "id": "fork:zcomputerwiz/llama.cpp",
@@ -6188,11 +6314,13 @@
    }
   ],
   "more": 0,
-  "text": "Assisted-by: Codex",
   "title": "cuda : gate fused MoE route maps on a consumer",
   "url": "https://github.com/zcomputerwiz/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "joins the steps that pick experts, off by default and without speeds",
+  "verdict": "skip"
  },
  {
   "id": "fork:zgiles/llama.cpp",
@@ -6227,10 +6355,12 @@
    }
   ],
   "more": 0,
-  "text": "With the MoE cache, the shared expert now runs on the device between the host\ncall of a layer and the wait for its result, as in deepseek4 and deepseek41.\nGGML_MOE_OVERLAP=0 turns it off.\n\nGLM-5.4 Q4_K_M on 2x Xeon 8260 and an RTX 5090: 7.5 -> 7.7 t/s. The output is\nbit-identical with the same number of cached experts.",
   "title": "glm-dsa: compute the shared expert while the host computes the routed experts",
   "url": "https://github.com/zgiles/llama.cpp",
   "why": "new commits",
-  "found": "2027-01-02T01:10:58Z"
+  "found": "2027-01-02T01:10:58Z",
+  "judged": "2027-01-02T06:27:20Z",
+  "reason": "experts on the CPU of a big server, 7.5 to 7.7 tokens/s",
+  "verdict": "skip"
  }
 ]

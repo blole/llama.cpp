@@ -3,76 +3,13 @@
 Collected every morning by [inbox.py](../master/.github/inbox/inbox.py), and sorted by an agent, for our GTX 1070 Tis and Tesla M60s.
 A "skip" says nothing about the work, only that it does nothing for these cards.
 
-## Not sorted yet (65)
+## Not sorted yet (0)
 
-- [fork:zgiles/llama.cpp](https://github.com/zgiles/llama.cpp) `glm-dsa: compute the shared expert while the host computes the routed experts` (new commits; cuda, moe), 5 commits
-- [fork:zcomputerwiz/llama.cpp](https://github.com/zcomputerwiz/llama.cpp) `cuda : gate fused MoE route maps on a consumer` (new commits; cuda, moe), 6 commits
-- [fork:xXG0DLessXx/llama.cpp](https://github.com/xXG0DLessXx/llama.cpp) `docs: slot-persist fingerprint and d2t check in the vega7 overview` (new commits; drafts, old cards), 3 commits
-- [fork:wispoffates/llama.cpp](https://github.com/wispoffates/llama.cpp) `docs: README, P100-SERIES, CREDITS & SETTINGS for p100-series-v5.77 (b13857, SWA F16 KV, dynamic MoE pruning; full gate G77)` (new commits; chat cache, cuda, moe, old cards), 6 commits
-- [fork:visorcraft/llama.cpp](https://github.com/visorcraft/llama.cpp) `mongrelkv: support dedicated-memory MTP speculative decoding with MHSP NextN carryover` (new commits; drafts), 1 commit
-- [fork:unslothai/llama.cpp](https://github.com/unslothai/llama.cpp) `tests : a short chat leaves the full prompt cache first only with the switch` (new commits; chat cache, cuda, drafts, moe), 27 commits
-- [fork:tetherto/qvac-fabric](https://github.com/tetherto/qvac-fabric) `ggml-cuda: chunked gated delta-net backward (#845)` (new commits; cuda), 1 commit
-- [fork:tc-mb/llama.cpp](https://github.com/tc-mb/llama.cpp) `bench: measure decode-only expert reads for the upstream moe-cache control` (new commits; moe), 1 commit
-- [fork:stew675/llama.cpp](https://github.com/stew675/llama.cpp) `expert-bundles Stage 6: opt-in next-layer routing-prediction lookahead prefetch (diagnostic)` (new commits; moe), 5 commits
-- [fork:spockz/llama.cpp](https://github.com/spockz/llama.cpp) `exp: H1 speculative next-layer prefetch prototype` (new commits; drafts, moe), 2 commits
-- [fork:speedyrulz/llama.cpp](https://github.com/speedyrulz/llama.cpp) `server : save the MoE cache after realtime and TTS tasks too` (new commits; chat cache, cuda, drafts, moe, rpc), 13 commits
-- [fork:pestopoppa/llama.cpp](https://github.com/pestopoppa/llama.cpp) `perf(dflash): enable 8-slot shared-pool graph reuse arena + harden allow_reuse & single-split alloc (V15-DFLASH2-DUAL-ARENA-REUSE-1)` (new commits; chat cache, drafts, moe), 10 commits
-- [fork:nvrohanv/llama.cpp](https://github.com/nvrohanv/llama.cpp) `cuda: add single-slot Muse Glimmer decoding and DFlash2 verification` (new commits; cuda, drafts), 1 commit
-- [fork:neurall/Sparky](https://github.com/neurall/Sparky) `fix: the experts' sum fuses above 15 experts (--moe fuse-off=sum-many), a table kept in RAM is no CPU fallback` (new commits; cuda, drafts, low quants, moe), 22 commits
-- [fork:lifeiteng/llama.cpp](https://github.com/lifeiteng/llama.cpp) `fix(cuda): align FTQ EXT_UP_GLU VIEW fusion check with Metal and Vulkan` (new commits; cuda), 1 commit
-- [fork:kymaticsjoe/llama.cpp](https://github.com/kymaticsjoe/llama.cpp) `Added action to compile llama cpp specifically for Nvidia V100 with CUDA drivers 12.2, for use on windows machines.` (new commits; cuda), 1 commit
-- [fork:karachisa/llama.cpp](https://github.com/karachisa/llama.cpp) `server: add opt-in solo-only adaptive MTP draft depth and exact per-position telemetry` (new commits; chat cache, drafts), 4 commits
-- [fork:kabachuha/llama.cpp](https://github.com/kabachuha/llama.cpp) `examples/fp8-merge-quantize: match peft merge rounding and expert count` (new commits; moe), 2 commits
-- [fork:inf9144/llama.cpp](https://github.com/inf9144/llama.cpp) `HIP: enable validated IQ3_XXS and IQ2_S MMB by default` (new commits; low quants), 2 commits
-- [fork:ilmmatias/llama.cpp](https://github.com/ilmmatias/llama.cpp) `cuda: handle negative expert ids in fused MMQ/MMVQ MoE paths` (new commits; cuda, moe), 1 commit
-- [fork:g8kig/llama.cpp](https://github.com/g8kig/llama.cpp) `ggml-cuda : support kv_rows flash attention on Volta` (new commits; cuda), 2 commits
-- [fork:etrent17/llama.cpp-maxwell](https://github.com/etrent17/llama.cpp-maxwell) `cuda: batch MoE prompts on SM 5.2 and tune single-token Q4_K decode` (new commits; cuda, moe), 1 commit
-- [fork:dimike27/llama.cpp](https://github.com/dimike27/llama.cpp) `Retain the Dory draft prefix through verification and replay only on rejection` (new commits; drafts), 1 commit
-- [fork:deadtrickster/llama.cpp](https://github.com/deadtrickster/llama.cpp) `llama-kv-cache-kpool: the pool input's scratch is reused across ubatches` (new commits; chat cache, cuda, drafts, moe, tensor split), 76 commits
-- [fork:dandm1/llama.cpp](https://github.com/dandm1/llama.cpp) `quant-advisor/fit-advisor: DeepSeek-V4.1 MXFP4/Engram/DSpark support, multi-geometry MoE bench, and 9x faster batch reuse` (new commits; cuda, drafts, moe), 2 commits
-- [fork:cyneck/llama.cpp](https://github.com/cyneck/llama.cpp) `moe : persist expert heat and add experimental DeepSeek2 layer-major prefill` (new commits; moe), 1 commit
-- [fork:carumine/llama.cpp](https://github.com/carumine/llama.cpp) `nemochonk : give the experts of the generation back before the small batches, also with reused graphs` (new commits; cuda, moe), 9 commits
-- [fork:amilan/llama.cpp](https://github.com/amilan/llama.cpp) `common: start the MTP drafter row from zeros unless it continues the slot` (new commits; drafts, moe), 5 commits
-- [fork:ThiagoRibas-dev/llama.cpp](https://github.com/ThiagoRibas-dev/llama.cpp) `ci : cache CUDA/MSVC builds and limit targets in windows-notebook-build.yml` (new commits; cuda), 1 commit
-- [fork:TheTom/llama-cpp-turboquant](https://github.com/TheTom/llama-cpp-turboquant) `tests: check live MoE cache reserve after session release` (new commits; cuda, drafts, moe), 3 commits
-- [fork:TernaryNet/llama.cpp](https://github.com/TernaryNet/llama.cpp) `scripts: one survey for a home PC, with experts on the drive (not to be merged)` (new commits; chat cache, drafts, moe), 28 commits
-- [fork:RaymondHuang210129/llama.cpp-adaptive-kv-streaming](https://github.com/RaymondHuang210129/llama.cpp-adaptive-kv-streaming) `server: align Glimmer prefill at shared checkpoint boundaries` (new commits; chat cache, cuda, drafts, low quants), 102 commits
-- [fork:PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) `cuda: add native in-place PQ2_0M support to fattn-mma-f16` (new commits; cuda), 1 commit
+
+## To try (5)
+
 - [fork:Methuselas/llama.cpp-turbo](https://github.com/Methuselas/llama.cpp-turbo) `spec : reserve n-gram rollback room only for models that roll back by replay` (new commits; cuda, drafts), 6 commits
-- [fork:Kaidoom/fusion.cpp](https://github.com/Kaidoom/fusion.cpp) `cuda : pack Nano expert activations directly into Q8_1 on Ada` (new commits; cuda, moe), 6 commits
-- [fork:JakeATX/llama-cpp-qwen-ampere](https://github.com/JakeATX/llama-cpp-qwen-ampere) `kv-cache: enable full-head K rotation by default for q4_0/q4_0` (new commits; chat cache), 1 commit
-- [fork:GenerelSchwerz/llama.cpp](https://github.com/GenerelSchwerz/llama.cpp) `moe : checkpoint host buffer handling, staging tests and hybrid research notes` (new commits; chat cache, drafts, moe), 2 commits
-- [fork:FredrikAV/llama.cpp](https://github.com/FredrikAV/llama.cpp) `tests : check that a long reply keeps the older prompt checkpoints` (new commits; chat cache), 2 commits
-- [fork:FirephoenixX02/llama.cpp-MI50](https://github.com/FirephoenixX02/llama.cpp-MI50) `ggml/cuda: trim GCN register pressure and refresh 9B bench` (new commits; cuda, old cards), 2 commits
-- [fork:DFveloper/aikar-engine](https://github.com/DFveloper/aikar-engine) `CUDA One-click Build` (new commits; cuda, moe), 3 commits
-- [fork:Bigshooter/llama.cpp](https://github.com/Bigshooter/llama.cpp) `nemochonk: Pascal IQ1_M MMQ, boundary compression, draft map, MMQ tuning` (new commits; drafts, low quants, old cards), 1 commit
-- [fork:Aweranx/llama.cpp](https://github.com/Aweranx/llama.cpp) `cuda : vectorize MXFP4 MMQ activation quantization` (new commits; cuda), 1 commit
-- [fork:AtomicBot-ai/llama.cpp](https://github.com/AtomicBot-ai/llama.cpp) `Support River-1 weight parts below 50 GB alongside four Engram files` (new commits; drafts, moe), 4 commits
-- [fork:Asmodeus1354/llama.cpp](https://github.com/Asmodeus1354/llama.cpp) `CUDA: few-row MMQ for Q2_K, IQ1_S and IQ1_M` (new commits; cuda, low quants), 1 commit
-- [fork:AmbassadorNo9902/llama.cpp](https://github.com/AmbassadorNo9902/llama.cpp) `Update build-3060ti.yml - NCCL off, toggleable tests on Linux` (new commits; tensor split), 1 commit
-- [fork:AlexSkellington/llama.cpp-pascal](https://github.com/AlexSkellington/llama.cpp-pascal) `allreduce: block counts by SM count for the direct reductions` (new commits; cuda, low quants, moe, old cards, tensor split), 15 commits
-- [fork:AMD-Ecosystem/llama.cpp](https://github.com/AMD-Ecosystem/llama.cpp) `Make the CUDA test target use the same static/shared library selection as ggml-cuda` (new commits; cuda), 1 commit
-- [pr:36509](https://github.com/ggml-org/llama.cpp/pull/36509) `hip : use __builtin_amdgcn_fdot2 on CDNA2/3/4 to fix v_dot2 wait-state hazard` (new; old cards, cuda)
-- [pr:34930](https://github.com/ggml-org/llama.cpp/pull/34930) `cuda : add DP4A BFP MUL_MAT and FlashAttention for Pascal (sm_61)` (older, changed; old cards, cuda)
-- [issue:36184](https://github.com/ggml-org/llama.cpp/issues/36184) `[CUDA] Auto-detect sm_75 devices without tensor cores (GTX 16xx / MX450 / MX550) and use DP4A MMQ kernels (~3x faster prefill)` (older, changed; old cards, cuda)
-- [issue:36529](https://github.com/ggml-org/llama.cpp/issues/36529) `Eval bug: -sm tensor aborts with GGML_ASSERT(offset == 0) when embedding more than one sequence in a batch` (new; tensor split)
-- [pr:36511](https://github.com/ggml-org/llama.cpp/pull/36511) `HIP: use the dot2 builtin for FP32 MMQ scale products` (new; cuda)
-- [issue:36504](https://github.com/ggml-org/llama.cpp/issues/36504) `Eval bug: CUDA OOM at first ~30K-token prompt with --moe-cache-fit on 8GB RTX 5060 when loading GSQ-RCO-IQ2_XS NemoChonk (build b13815)` (new; moe, low quants, cuda)
-- [pr:36517](https://github.com/ggml-org/llama.cpp/pull/36517) `ggml-cuda : refactoring: reuse the MMVQ GLU helper and share MMQ launch arguments` (new; old cards, cuda)
-- [pr:36505](https://github.com/ggml-org/llama.cpp/pull/36505) `common : fix CPU threadpool affinity for MoE cache, draft contexts, and MTP verification` (new; moe, drafts)
-- [pr:36164](https://github.com/ggml-org/llama.cpp/pull/36164) `ggml-cuda : clamp MMVQ weight reads in partial row blocks` (older, changed; old cards, cuda)
-- [pr:35176](https://github.com/ggml-org/llama.cpp/pull/35176) `model : pass indexer_top_k as n_kv_max for NemoChonk` (older, changed; old cards)
-- [pr:36297](https://github.com/ggml-org/llama.cpp/pull/36297) `CUDA: add an MMQ kernel for Q4_K and Q5_K MoE experts` (new; moe, cuda)
-- [issue:36503](https://github.com/ggml-org/llama.cpp/issues/36503) `CUDA: CONV_2D_DW rejects BF16 kernels, so the direct PLE conv is disabled on qwen4exp GGUFs with BF16 ple_conv1d (ISTA-DASLab GSQ-RCO)` (new; tensor split, cuda)
-- [pr:36502](https://github.com/ggml-org/llama.cpp/pull/36502) `plm : keep 3D V tensor shape for flash attention` (new; tensor split)
-- [pr:36499](https://github.com/ggml-org/llama.cpp/pull/36499) `CUDA/HIP: better BLAS selection, respect ggml_prec` (new; cuda)
-- [pr:36490](https://github.com/ggml-org/llama.cpp/pull/36490) `cuda : support SUM on sliced F32 views` (new; cuda)
-- [issue:36482](https://github.com/ggml-org/llama.cpp/issues/36482) `CUDA scratch allocation failures use a process-wide abort` (new; cuda)
-- [pr:35190](https://github.com/ggml-org/llama.cpp/pull/35190) `HIP: size RDNA4 MMVQ warps by row length and widen 2-8 column blocks` (older, changed; old cards, cuda)
-- [pr:36466](https://github.com/ggml-org/llama.cpp/pull/36466) `hip : raise Q6_K MMQ batch limit to 512 on RDNA 3.5` (new; cuda)
-
-## To try (4)
-
+  **try**: n-gram drafts on Qwen4 and Qwen3.5 no longer save the state and compute twice, about twice as fast when editing on an RTX 4090, ticket 95
 - [fork:HeXis-YS/llama.cpp](https://github.com/HeXis-YS/llama.cpp) `cuda : add Pascal FP32 D=72 F16/F16 flash attention kernel` (new commits; cuda, old cards, tensor split), 3 commits
   **try**: copies both ways at once in the sums between two Pascal cards, ticket 76
 - [pr:36375](https://github.com/ggml-org/llama.cpp/pull/36375) `server : keep one context checkpoint per min-step span` (new; chat cache)
@@ -82,8 +19,40 @@ A "skip" says nothing about the work, only that it does nothing for these cards.
 - [pr:36354](https://github.com/ggml-org/llama.cpp/pull/36354) `CUDA : speed up IQ2/IQ3 matrix-vector multiplication` (2 new comments; low quants, cuda)
   **try**: cheaper signs for IQ2 and IQ3 with the same result, and NemoChonk is IQ2_XS, ticket 77
 
-## Watched (16)
+## Watched (36)
 
+- [fork:spockz/llama.cpp](https://github.com/spockz/llama.cpp) `exp: H1 speculative next-layer prefetch prototype` (new commits; drafts, moe), 2 commits
+  **watch**: guesses the next layer's experts and fetches them early, for NemoChonk; a prototype without speeds
+- [fork:speedyrulz/llama.cpp](https://github.com/speedyrulz/llama.cpp) `server : save the MoE cache after realtime and TTS tasks too` (new commits; chat cache, cuda, drafts, moe, rpc), 13 commits
+  **watch**: small fixes, one so that rpc-server survives a failed connection; ours is restarted by Kubernetes anyway
+- [fork:nvrohanv/llama.cpp](https://github.com/nvrohanv/llama.cpp) `cuda: add single-slot Muse Glimmer decoding and DFlash2 verification` (new commits; cuda, drafts), 1 commit
+  **watch**: faster Muse for a single chat, with DFlash2 drafts; no speeds, and those drafts take VRAM that our chats need
+- [fork:g8kig/llama.cpp](https://github.com/g8kig/llama.cpp) `ggml-cuda : support kv_rows flash attention on Volta` (new commits; cuda), 2 commits
+  **watch**: adds the BF16 convolution that upstream issue 36503 misses; our logs of the last three days don't show that we need it
+- [fork:etrent17/llama.cpp-maxwell](https://github.com/etrent17/llama.cpp-maxwell) `cuda: batch MoE prompts on SM 5.2 and tune single-token Q4_K decode` (new commits; cuda, moe), 1 commit
+  **watch**: on the M60: expert prompts as in our pull request 29, and another layout for Q4_K times one vector; ours does that in fp32 but not for experts, and no speeds are given
+- [fork:carumine/llama.cpp](https://github.com/carumine/llama.cpp) `nemochonk : give the experts of the generation back before the small batches, also with reused graphs` (new commits; cuda, moe), 9 commits
+  **watch**: NemoChonk reads prompts faster with its most used experts on the card, but the new kernels use tensor cores
+- [fork:amilan/llama.cpp](https://github.com/amilan/llama.cpp) `common: start the MTP drafter row from zeros unless it continues the slot` (new commits; drafts, moe), 5 commits
+  **watch**: makes an MTP draft independent of the request before it; only how many drafts are accepted can change, and no gain is given
+- [fork:RaymondHuang210129/llama.cpp-adaptive-kv-streaming](https://github.com/RaymondHuang210129/llama.cpp-adaptive-kv-streaming) `server: align Glimmer prefill at shared checkpoint boundaries` (new commits; chat cache, cuda, drafts, low quants), 102 commits
+  **watch**: keeps Muse's chat cache in RAM and streams it; ours fits in VRAM, and it's a large change without speeds for old cards
+- [fork:JakeATX/llama-cpp-qwen-ampere](https://github.com/JakeATX/llama-cpp-qwen-ampere) `kv-cache: enable full-head K rotation by default for q4_0/q4_0` (new commits; chat cache), 1 commit
+  **watch**: rotates the keys of a q4_0 chat cache by default, which may keep more quality; Qwen4 has such a cache here, but nothing is measured in the commit's title
+- [pr:34930](https://github.com/ggml-org/llama.cpp/pull/34930) `cuda : add DP4A BFP MUL_MAT and FlashAttention for Pascal (sm_61)` (older, changed; old cards, cuda)
+  **watch**: attention in whole numbers on Pascal, which ours has in part (fork pull request 27); a tester now found a crash in it
+- [pr:36164](https://github.com/ggml-org/llama.cpp/pull/36164) `ggml-cuda : clamp MMVQ weight reads in partial row blocks` (older, changed; old cards, cuda)
+  **watch**: no reads past the last row in the kernels for a few vectors, which ours has changed too; no speeds for our cards
+- [pr:35176](https://github.com/ggml-org/llama.cpp/pull/35176) `model : pass indexer_top_k as n_kv_max for NemoChonk` (older, changed; old cards)
+  **watch**: NemoChonk reads only the picked parts of a long chat, but the attention kernel for it needs Turing or newer
+- [issue:36503](https://github.com/ggml-org/llama.cpp/issues/36503) `CUDA: CONV_2D_DW rejects BF16 kernels, so the direct PLE conv is disabled on qwen4exp GGUFs with BF16 ple_conv1d (ISTA-DASLab GSQ-RCO)` (new; tensor split, cuda)
+  **watch**: Qwen4 files with a BF16 convolution compute it the slow way; our logs of the last three days don't show that ours does
+- [pr:36499](https://github.com/ggml-org/llama.cpp/pull/36499) `CUDA/HIP: better BLAS selection, respect ggml_prec` (new; cuda)
+  **watch**: changes how matrices in 16 bits are multiplied on Pascal; none of our models relies on it, but look again when it merges
+- [issue:36482](https://github.com/ggml-org/llama.cpp/issues/36482) `CUDA scratch allocation failures use a process-wide abort` (new; cuda)
+  **watch**: running out of VRAM ends the whole server, as we have seen on the M60s, but there is no fix yet
+- [fork:wispoffates/llama.cpp](https://github.com/wispoffates/llama.cpp) `docs: README, P100-SERIES, CREDITS & SETTINGS for p100-series-v5.77 (b13857, SWA F16 KV, dynamic MoE pruning; full gate G77)` (new commits; chat cache, cuda, moe, old cards), 6 commits
+  **watch**: for the P100: skips hidden parts of a chat in attention, and takes the sum over experts of ticket 58; no speeds in the commits
 - [fork:willtejeda/llama.cpp](https://github.com/willtejeda/llama.cpp) `cuda: map a warp to each row of stacked Pascal MLA projections` (new commits; cuda, old cards), 1 commit
   **watch**: faster small products on Pascal for attention like DeepSeek's, measured only as a part of a step
 - [fork:thelittlefireman/llama.cpp](https://github.com/thelittlefireman/llama.cpp) `hip: pack Q2_K scales and prescale weights in GCN MMVQ` (new commits; low quants, tensor split), 3 commits
@@ -96,18 +65,26 @@ A "skip" says nothing about the work, only that it does nothing for these cards.
   **watch**: attention on a chat cache of a few bits, with a kernel for Pascal; needs a part trained for each model
 - [fork:brasalabs1/llama.cpp](https://github.com/brasalabs1/llama.cpp) `X7: speculative: opt-in bounded recurrent rollback for ngram-simple` (new commits; cuda, drafts), 3 commits
   **watch**: takes back a wrong copied draft without going back to a checkpoint, which costs Qwen4 a step now; for another way of drafting, and not run yet
+- [fork:Bigshooter/llama.cpp](https://github.com/Bigshooter/llama.cpp) `nemochonk: Pascal IQ1_M MMQ, boundary compression, draft map, MMQ tuning` (new commits; drafts, low quants, old cards), 1 commit
+  **watch**: NemoChonk on Pascal: IQ1_M prompts on the card and smaller copies between cards in layer split; no speeds, and ours is IQ2_XS in tensor split
 - [fork:AaronWangTT/llama.cpp](https://github.com/AaronWangTT/llama.cpp) `server : halve checkpoint steps in the final partial prompt block` (new commits; chat cache, moe), 6 commits
   **watch**: finer checkpoints near the end of a prompt, which could save reading in Qwen4's chats; the rest is for Radeon
 - [pr:31156](https://github.com/ggml-org/llama.cpp/pull/31156) `llama : graph arenas per topology, with schedulers that share the compute buffers` (older, changed; tensor split)
   **watch**: keeps the graphs of several batch shapes, 2 to 15 % faster with drafts on fast cards; not in split mode tensor, and approved, so it will probably come by itself
+- [fork:unslothai/llama.cpp](https://github.com/unslothai/llama.cpp) `tests : a short chat leaves the full prompt cache first only with the switch` (new commits; chat cache, cuda, drafts, moe), 27 commits
+  **watch**: joins NemoChonk's many small kernels and keeps checkpoints better, but it's off by default, without speeds, and under the AGPL, so its code can't simply go into ours
 - [fork:centlakestefan/llama.cpp-mi50](https://github.com/centlakestefan/llama.cpp-mi50) `HIP: use the tile FA kernel for a quantized KV cache with a high GQA ratio at decode` (new commits; chat cache), 1 commit
   **watch**: quantized chat cache on Radeons, compare with ours if a card like it comes
 - [fork:avivsinai/llama.cpp](https://github.com/avivsinai/llama.cpp) `server: optionally spread checkpoints across a fixed slot budget (#7)` (new commits; chat cache), 1 commit
   **watch**: spreads checkpoints over a fixed number, an alternative to 36375
+- [fork:TernaryNet/llama.cpp](https://github.com/TernaryNet/llama.cpp) `scripts: one survey for a home PC, with experts on the drive (not to be merged)` (new commits; chat cache, drafts, moe), 28 commits
+  **watch**: experts read from the drive ahead of time by the CPU, near ticket 79, but still a draft
 - [fork:Lbnf-creator/llama.cpp-gfx906](https://github.com/Lbnf-creator/llama.cpp-gfx906) `docs : iq2_s / iq3_s expert kernels, Qwen4 IQ3_XXS on one card` (new commits; low quants, moe, old cards), 2 commits
   **watch**: faster experts on older Radeons, the MI25's kind
 - [fork:KyleAnthonyShepherd/llama.cpp](https://github.com/KyleAnthonyShepherd/llama.cpp) `llama : size the expert hot store by the card's free VRAM, settle the buffers at load` (new commits; chat cache, cuda, moe), 6 commits
   **watch**: Qwen4 with its chat cache in RAM, reading only the picked rows over the bus: longer chats on fewer cards, on top of a large rewrite of its own
+- [fork:AlexSkellington/llama.cpp-pascal](https://github.com/AlexSkellington/llama.cpp-pascal) `allreduce: block counts by SM count for the direct reductions` (new commits; cuda, low quants, moe, old cards, tensor split), 15 commits
+  **watch**: tunes kernels on Pascal for Qwen4, mostly for IQ4_XS and Q8_0 while ours is Q4_K, with gains measured per kernel and not for a model
 - [pr:36265](https://github.com/ggml-org/llama.cpp/pull/36265) `cuda : use a sliding window in the fused SSM convolution` (new; cuda)
   **watch**: faster short convolutions for recurrent layers, measured only on an H800
 - [pr:36378](https://github.com/ggml-org/llama.cpp/pull/36378) `kv-cache : add --cache-type-k-indexer (-ctki) for sparse attention indexers` (new; chat cache)
@@ -118,6 +95,97 @@ A "skip" says nothing about the work, only that it does nothing for these cards.
   **watch**: a base for faster fp16 and bf16 experts, still being tuned
 
 ## Skipped in the last two weeks
+
+### 2027-01-02
+
+- [pr:36466](https://github.com/ggml-org/llama.cpp/pull/36466) `hip : raise Q6_K MMQ batch limit to 512 on RDNA 3.5` (new; cuda)
+  **skip**: only for AMD's RDNA 3.5
+- [pr:35190](https://github.com/ggml-org/llama.cpp/pull/35190) `HIP: size RDNA4 MMVQ warps by row length and widen 2-8 column blocks` (older, changed; old cards, cuda)
+  **skip**: only for AMD's RDNA 4
+- [pr:36490](https://github.com/ggml-org/llama.cpp/pull/36490) `cuda : support SUM on sliced F32 views` (new; cuda)
+  **skip**: for training graphs, which we don't run
+- [pr:36502](https://github.com/ggml-org/llama.cpp/pull/36502) `plm : keep 3D V tensor shape for flash attention` (new; tensor split)
+  **skip**: a fix for PLM, which we don't run
+- [pr:36297](https://github.com/ggml-org/llama.cpp/pull/36297) `CUDA: add an MMQ kernel for Q4_K and Q5_K MoE experts` (new; moe, cuda)
+  **skip**: merged; the new kernel needs tensor cores, which our cards don't have
+- [pr:36505](https://github.com/ggml-org/llama.cpp/pull/36505) `common : fix CPU threadpool affinity for MoE cache, draft contexts, and MTP verification` (new; moe, drafts)
+  **skip**: for CPUs with fast and slow cores, and only with a CPU mask, which we don't set
+- [pr:36517](https://github.com/ggml-org/llama.cpp/pull/36517) `ggml-cuda : refactoring: reuse the MMVQ GLU helper and share MMQ launch arguments` (new; old cards, cuda)
+  **skip**: a cleanup without any gain in speed
+- [issue:36504](https://github.com/ggml-org/llama.cpp/issues/36504) `Eval bug: CUDA OOM at first ~30K-token prompt with --moe-cache-fit on 8GB RTX 5060 when loading GSQ-RCO-IQ2_XS NemoChonk (build b13815)` (new; moe, low quants, cuda)
+  **skip**: about --moe-cache-fit, which we don't use; we set the cache's size ourselves
+- [pr:36511](https://github.com/ggml-org/llama.cpp/pull/36511) `HIP: use the dot2 builtin for FP32 MMQ scale products` (new; cuda)
+  **skip**: only for AMD cards
+- [issue:36529](https://github.com/ggml-org/llama.cpp/issues/36529) `Eval bug: -sm tensor aborts with GGML_ASSERT(offset == 0) when embedding more than one sequence in a batch` (new; tensor split)
+  **skip**: embeddings in tensor split, which we don't compute
+- [issue:36184](https://github.com/ggml-org/llama.cpp/issues/36184) `[CUDA] Auto-detect sm_75 devices without tensor cores (GTX 16xx / MX450 / MX550) and use DP4A MMQ kernels (~3x faster prefill)` (older, changed; old cards, cuda)
+  **skip**: for GTX 16 cards, built with a newer CUDA
+- [pr:36509](https://github.com/ggml-org/llama.cpp/pull/36509) `hip : use __builtin_amdgcn_fdot2 on CDNA2/3/4 to fix v_dot2 wait-state hazard` (new; old cards, cuda)
+  **skip**: only for AMD's CDNA cards
+- [fork:AMD-Ecosystem/llama.cpp](https://github.com/AMD-Ecosystem/llama.cpp) `Make the CUDA test target use the same static/shared library selection as ggml-cuda` (new commits; cuda), 1 commit
+  **mute**: for AMD hardware
+- [fork:AmbassadorNo9902/llama.cpp](https://github.com/AmbassadorNo9902/llama.cpp) `Update build-3060ti.yml - NCCL off, toggleable tests on Linux` (new commits; tensor split), 1 commit
+  **mute**: only a build for the RTX 3060 Ti
+- [fork:Asmodeus1354/llama.cpp](https://github.com/Asmodeus1354/llama.cpp) `CUDA: few-row MMQ for Q2_K, IQ1_S and IQ1_M` (new commits; cuda, low quants), 1 commit
+  **skip**: a kernel for IQ1 and Q2_K that needs tensor cores
+- [fork:AtomicBot-ai/llama.cpp](https://github.com/AtomicBot-ai/llama.cpp) `Support River-1 weight parts below 50 GB alongside four Engram files` (new commits; drafts, moe), 4 commits
+  **skip**: only for the River-1 model, which we don't run
+- [fork:Aweranx/llama.cpp](https://github.com/Aweranx/llama.cpp) `cuda : vectorize MXFP4 MMQ activation quantization` (new commits; cuda), 1 commit
+  **skip**: for MXFP4 weights, which only our NemoChonk draft has
+- [fork:DFveloper/aikar-engine](https://github.com/DFveloper/aikar-engine) `CUDA One-click Build` (new commits; cuda, moe), 3 commits
+  **skip**: MXFP8 and training
+- [fork:FirephoenixX02/llama.cpp-MI50](https://github.com/FirephoenixX02/llama.cpp-MI50) `ggml/cuda: trim GCN register pressure and refresh 9B bench` (new commits; cuda, old cards), 2 commits
+  **mute**: only for AMD's MI50
+- [fork:FredrikAV/llama.cpp](https://github.com/FredrikAV/llama.cpp) `tests : check that a long reply keeps the older prompt checkpoints` (new commits; chat cache), 2 commits
+  **skip**: thins out a chat's checkpoints, which ticket 57 is about already
+- [fork:GenerelSchwerz/llama.cpp](https://github.com/GenerelSchwerz/llama.cpp) `moe : checkpoint host buffer handling, staging tests and hybrid research notes` (new commits; chat cache, drafts, moe), 2 commits
+  **skip**: tests and notes for its own expert staging, without speeds
+- [fork:Kaidoom/fusion.cpp](https://github.com/Kaidoom/fusion.cpp) `cuda : pack Nano expert activations directly into Q8_1 on Ada` (new commits; cuda, moe), 6 commits
+  **skip**: tuned for RTX 40 cards and another model
+- [fork:PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) `cuda: add native in-place PQ2_0M support to fattn-mma-f16` (new commits; cuda), 1 commit
+  **skip**: attention for its own format, with tensor cores
+- [fork:TheTom/llama-cpp-turboquant](https://github.com/TheTom/llama-cpp-turboquant) `tests: check live MoE cache reserve after session release` (new commits; cuda, drafts, moe), 3 commits
+  **skip**: tests and fixes for its own formats
+- [fork:ThiagoRibas-dev/llama.cpp](https://github.com/ThiagoRibas-dev/llama.cpp) `ci : cache CUDA/MSVC builds and limit targets in windows-notebook-build.yml` (new commits; cuda), 1 commit
+  **skip**: only builds for Windows
+- [fork:cyneck/llama.cpp](https://github.com/cyneck/llama.cpp) `moe : persist expert heat and add experimental DeepSeek2 layer-major prefill` (new commits; moe), 1 commit
+  **skip**: an experiment for DeepSeek2, without speeds
+- [fork:dandm1/llama.cpp](https://github.com/dandm1/llama.cpp) `quant-advisor/fit-advisor: DeepSeek-V4.1 MXFP4/Engram/DSpark support, multi-geometry MoE bench, and 9x faster batch reuse` (new commits; cuda, drafts, moe), 2 commits
+  **skip**: tools that pick a quantization, not the engine
+- [fork:deadtrickster/llama.cpp](https://github.com/deadtrickster/llama.cpp) `llama-kv-cache-kpool: the pool input's scratch is reused across ubatches` (new commits; chat cache, cuda, drafts, moe, tensor split), 76 commits
+  **skip**: debugging and tuning for AMD's RDNA 4
+- [fork:dimike27/llama.cpp](https://github.com/dimike27/llama.cpp) `Retain the Dory draft prefix through verification and replay only on rejection` (new commits; drafts), 1 commit
+  **skip**: drafts for the Dory model, which we don't run
+- [fork:ilmmatias/llama.cpp](https://github.com/ilmmatias/llama.cpp) `cuda: handle negative expert ids in fused MMQ/MMVQ MoE paths` (new commits; cuda, moe), 1 commit
+  **skip**: for experts that are left out on purpose, which we don't do
+- [fork:inf9144/llama.cpp](https://github.com/inf9144/llama.cpp) `HIP: enable validated IQ3_XXS and IQ2_S MMB by default` (new commits; low quants), 2 commits
+  **mute**: for AMD cards
+- [fork:kabachuha/llama.cpp](https://github.com/kabachuha/llama.cpp) `examples/fp8-merge-quantize: match peft merge rounding and expert count` (new commits; moe), 2 commits
+  **skip**: a tool that converts weights
+- [fork:karachisa/llama.cpp](https://github.com/karachisa/llama.cpp) `server: add opt-in solo-only adaptive MTP draft depth and exact per-position telemetry` (new commits; chat cache, drafts), 4 commits
+  **skip**: adapts the length of MTP drafts; NemoChonk is fastest here with one token, and Qwen4 drafts without MTP
+- [fork:kymaticsjoe/llama.cpp](https://github.com/kymaticsjoe/llama.cpp) `Added action to compile llama cpp specifically for Nvidia V100 with CUDA drivers 12.2, for use on windows machines.` (new commits; cuda), 1 commit
+  **mute**: only a build for the V100 on Windows
+- [fork:lifeiteng/llama.cpp](https://github.com/lifeiteng/llama.cpp) `fix(cuda): align FTQ EXT_UP_GLU VIEW fusion check with Metal and Vulkan` (new commits; cuda), 1 commit
+  **skip**: a fix for joining kernels in a model that we don't run
+- [fork:neurall/Sparky](https://github.com/neurall/Sparky) `fix: the experts' sum fuses above 15 experts (--moe fuse-off=sum-many), a table kept in RAM is no CPU fallback` (new commits; cuda, drafts, low quants, moe), 22 commits
+  **skip**: its own engine for many kinds of models, too far from ours to take parts of
+- [fork:pestopoppa/llama.cpp](https://github.com/pestopoppa/llama.cpp) `perf(dflash): enable 8-slot shared-pool graph reuse arena + harden allow_reuse & single-split alloc (V15-DFLASH2-DUAL-ARENA-REUSE-1)` (new commits; chat cache, drafts, moe), 10 commits
+  **skip**: mostly AMD and CPU, and copies of upstream's pull requests
+- [fork:stew675/llama.cpp](https://github.com/stew675/llama.cpp) `expert-bundles Stage 6: opt-in next-layer routing-prediction lookahead prefetch (diagnostic)` (new commits; moe), 5 commits
+  **skip**: its author found that fetching the guessed experts early gains nothing or is slower
+- [fork:tc-mb/llama.cpp](https://github.com/tc-mb/llama.cpp) `bench: measure decode-only expert reads for the upstream moe-cache control` (new commits; moe), 1 commit
+  **skip**: only a measurement of the expert cache
+- [fork:tetherto/qvac-fabric](https://github.com/tetherto/qvac-fabric) `ggml-cuda: chunked gated delta-net backward (#845)` (new commits; cuda), 1 commit
+  **skip**: training
+- [fork:visorcraft/llama.cpp](https://github.com/visorcraft/llama.cpp) `mongrelkv: support dedicated-memory MTP speculative decoding with MHSP NextN carryover` (new commits; drafts), 1 commit
+  **skip**: drafts for its own kind of chat cache
+- [fork:xXG0DLessXx/llama.cpp](https://github.com/xXG0DLessXx/llama.cpp) `docs: slot-persist fingerprint and d2t check in the vega7 overview` (new commits; drafts, old cards), 3 commits
+  **skip**: for AMD's Vega
+- [fork:zcomputerwiz/llama.cpp](https://github.com/zcomputerwiz/llama.cpp) `cuda : gate fused MoE route maps on a consumer` (new commits; cuda, moe), 6 commits
+  **skip**: joins the steps that pick experts, off by default and without speeds
+- [fork:zgiles/llama.cpp](https://github.com/zgiles/llama.cpp) `glm-dsa: compute the shared expert while the host computes the routed experts` (new commits; cuda, moe), 5 commits
+  **skip**: experts on the CPU of a big server, 7.5 to 7.7 tokens/s
 
 ### 2027-01-01
 
