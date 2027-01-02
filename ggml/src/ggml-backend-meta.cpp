@@ -143,7 +143,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
         /* .buffer_from_host_ptr  = */ false, // Not implemented.
         /* .events                = */ false, // implemented, but pipeline parallelism, which this turns on, is not
         /* .mmap_support          = */ true,
-        /* .fast_async_host_input = */ false,
+        /* .fast_async_host_input = */ true,
     };
     for (ggml_backend_dev_t simple_dev : meta_dev_ctx->simple_devs) {
         ggml_backend_dev_props tmp_props;
@@ -153,6 +153,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
         props->caps.buffer_from_host_ptr = props->caps.buffer_from_host_ptr && tmp_props.caps.buffer_from_host_ptr;
         props->caps.events               = props->caps.events               && tmp_props.caps.events;
         props->caps.mmap_support         = props->caps.mmap_support         && tmp_props.caps.mmap_support;
+        props->caps.fast_async_host_input = props->caps.fast_async_host_input && tmp_props.caps.fast_async_host_input;
     }
 }
 
@@ -2678,7 +2679,18 @@ static void ggml_backend_meta_free(ggml_backend_t backend) {
     delete backend;
 }
 
+static enum ggml_status ggml_backend_meta_leapfrog_submit_held(ggml_backend_t backend);
+
+// Whoever goes on with the first graph of a pair before the second one is announced needs it to be launched.
+static void ggml_backend_meta_launch_held(ggml_backend_t backend) {
+    if (((ggml_backend_meta_context *) backend->context)->leapfrog == ggml_backend_meta_context::LEAPFROG_HELD) {
+        const ggml_status status = ggml_backend_meta_leapfrog_submit_held(backend);
+        GGML_ASSERT(status == GGML_STATUS_SUCCESS);
+    }
+}
+
 static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_backend_meta_launch_held(backend);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
     GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
@@ -2788,14 +2800,8 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
     }
 }
 
-static enum ggml_status ggml_backend_meta_leapfrog_submit_held(ggml_backend_t backend);
-
 static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
-    // Whoever waits for the first graph of a pair before the second one is announced needs its results.
-    if (((ggml_backend_meta_context *) backend->context)->leapfrog == ggml_backend_meta_context::LEAPFROG_HELD) {
-        const ggml_status status = ggml_backend_meta_leapfrog_submit_held(backend);
-        GGML_ASSERT(status == GGML_STATUS_SUCCESS);
-    }
+    ggml_backend_meta_launch_held(backend);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     for (size_t i = 0; i < n_backends; i++) {
         ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, i));
