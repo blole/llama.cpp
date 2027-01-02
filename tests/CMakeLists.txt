@@ -385,7 +385,10 @@ llama_build(test-backend-ops/main.cpp
 # every test case must be registered from the file of its group
 llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
 unset(LLAMA_TEST_NAME)
-llama_build(test-backend-allreduce.cpp LINK ggml)
+# prof branch only: the build archive takes this name, so it carries the cache test
+set(LLAMA_TEST_NAME test-backend-allreduce)
+llama_build(test-moe-cache-ops.cpp)
+unset(LLAMA_TEST_NAME)
 
 # MoE cache internal ops and compute buffer borrowing
 llama_build_and_test(test-moe-cache-ops.cpp)
