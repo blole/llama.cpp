@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cstring>
 #include <algorithm>
+#include <set>
 #include <sstream>
 
 static void copy_embd_rows(const ggml_tensor * src, int64_t i_src, ggml_tensor * dst, int64_t i_dst, int64_t n) {
@@ -763,6 +764,32 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
     return ubatch_add(idxs, idxs.size(), false);
 }
 
+// the longest run of evenly spaced ids, preferring neighbours and then the lowest ids
+static std::vector<llama_seq_id> longest_even_run(const std::set<llama_seq_id> & ids) {
+    std::vector<llama_seq_id> res;
+
+    for (const llama_seq_id first : ids) {
+        for (auto it = ids.upper_bound(first); it != ids.end(); ++it) {
+            const llama_seq_id step = *it - first;
+
+            std::vector<llama_seq_id> cur = { first };
+            while (ids.count(cur.back() + step)) {
+                cur.push_back(cur.back() + step);
+            }
+
+            if (cur.size() > res.size() || (cur.size() == res.size() && step < res[1] - res[0])) {
+                res = std::move(cur);
+            }
+        }
+    }
+
+    if (res.empty() && !ids.empty()) {
+        res.push_back(*ids.begin());
+    }
+
+    return res;
+}
+
 llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
     if (sequential && has_cpl) {
         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
@@ -772,10 +799,25 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 
     std::vector<seq_set_t> cur_seq_set;
 
-    llama_seq_id last_seq_id = -1;
+    // without coupled sequences each token has a single sequence id
+    if (sequential) {
+        std::set<llama_seq_id> ids;
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            if (!used[i]) {
+                ids.insert(batch.seq_id[i][0]);
+            }
+        }
+
+        for (const llama_seq_id id : longest_even_run(ids)) {
+            if (cur_seq_set.size() >= n_ubatch) {
+                break;
+            }
+            cur_seq_set.emplace_back().set(id);
+        }
+    }
 
     // determine the non-overlapping sequence sets participating in this ubatch
-    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+    for (int32_t i = 0; i < batch.n_tokens && !sequential; ++i) {
         if (used[i]) {
             continue;
         }
@@ -790,15 +832,8 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             }
         }
 
-        // accept only increasing sequence ids
-        if (sequential) {
-            add = add && (cur_seq_set.empty() || batch.seq_id[i][0] == last_seq_id + 1);
-        }
-
         if (add) {
             cur_seq_set.push_back(seq_set[i]);
-
-            last_seq_id = batch.seq_id[i][0];
 
             if (cur_seq_set.size() > n_ubatch) {
                 break;
@@ -868,7 +903,7 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             return (uint32_t) (seq_set_map[cur_seq_set[s]].size() - cur_idx[s]);
         };
 
-        // keep the longest prefix of seqs that satisfy the constraint, to preserve sequential seq ids
+        // keep the longest prefix of seqs that satisfy the constraint, to preserve evenly spaced seq ids
         uint32_t n_keep = 0;
         while (n_keep < n_seqs) {
             const uint32_t remaining = n_remaining(n_keep);

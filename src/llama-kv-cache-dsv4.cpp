@@ -814,8 +814,8 @@ static llama_kv_cache::slot_info_vec_t dsv4_build_comp_sinfos(
             sinfo.idxs[s].resize(1, 0);
         }
 
-        if (n_stream > 1 && sinfo.s1 - sinfo.s0 + 1 != ns) {
-            throw std::runtime_error("DSV4 compressed streams are not contiguous in ubatch");
+        if (n_stream > 1 && sinfo.s1 != sinfo.s0 + (ns - 1)*sinfo.stream_step()) {
+            throw std::runtime_error("DSV4 compressed streams are not evenly spaced in ubatch");
         }
 
         sinfos.push_back(std::move(sinfo));

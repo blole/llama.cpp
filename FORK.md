@@ -37,6 +37,7 @@ Its history is never rewritten.
 | Sums between local cards and an rpc-server's | [13](https://github.com/blole/llama.cpp/pull/13), [18](https://github.com/blole/llama.cpp/pull/18), [74](https://github.com/blole/llama.cpp/pull/74) | not offered | always on; `GGML_RPC_NO_COMM=1`, `GGML_RPC_NO_HUB=1` turn it off |
 | The same with large sums in 8 bits, for a slow network | [74](https://github.com/blole/llama.cpp/pull/74) | not offered | `GGML_RPC_WIRE=q8-all` in the client; slightly less exact |
 | Draft only while few chats write at once | [53](https://github.com/blole/llama.cpp/pull/53) | not offered | `--spec-draft-max-slots` |
+| Any two chats share a batch with a cache per chat, not only those in neighbouring slots | [98](https://github.com/blole/llama.cpp/pull/98) | not offered | always on |
 | Faster writing with a quantized chat cache | [31](https://github.com/blole/llama.cpp/pull/31) | [35868](https://github.com/ggml-org/llama.cpp/pull/35868) at a1d25191b | always on |
 | Qwen4: read only the picked parts of a long chat | [15](https://github.com/blole/llama.cpp/pull/15) | not offered | always on without an RTX card or over RPC |
 | Faster Q4_K times a few vectors on Maxwell | [17](https://github.com/blole/llama.cpp/pull/17) | not offered | always on |
