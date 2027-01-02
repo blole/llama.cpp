@@ -2798,6 +2798,10 @@ struct llama_moe_cache::impl {
             }
             if (s >= lru.n_slots) {
                 s = g.swap_out[0].size() + g.swap_out[1].size() < n_out_max ? lru.find_victim(il) : -1;
+                static const bool prof_drop = getenv("SWAP_DROP") != nullptr;
+                if (prof_drop) {
+                    s = -1;
+                }
                 if (s < 0) {
                     stats_swap.dropped++;
                     continue;
