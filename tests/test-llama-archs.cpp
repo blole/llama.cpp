@@ -1283,18 +1283,27 @@ static int32_t get_logits_mixed(
     return 0;
 }
 
+// an empty value removes the variable
+static void set_env(const char * name, const std::string & value) {
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());
+#else
+    if (value.empty()) {
+        unsetenv(name);
+    } else {
+        setenv(name, value.c_str(), 1);
+    }
+#endif
+}
+
 // Reading two ubatches at once must not change the results, except for the order in which the devices' parts of a sum
 // are added. Returns the NMSE, or infinity if something failed.
-static double check_leapfrog(llama_model * model, const std::vector<llama_token> & tokens) {
-    auto set_leapfrog = [](const char * value) {
-#ifdef _WIN32
-        _putenv_s("LLAMA_LEAPFROG", value);
-#else
-        setenv("LLAMA_LEAPFROG", value, 1);
-#endif
-    };
+// sync_experts: the first device selects the experts for all, as it does when the devices differ
+static double check_leapfrog(llama_model * model, const std::vector<llama_token> & tokens, bool sync_experts) {
     const char * env = getenv("LLAMA_LEAPFROG");
-    const std::string env_old = env ? env : "0";
+    const std::string env_old = env ? env : "";
+    const char * env_sync = getenv("GGML_META_SYNC_EXPERTS");
+    const std::string env_sync_old = env_sync ? env_sync : "";
 
     const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
     std::vector<float> logits[2];
@@ -1304,9 +1313,13 @@ static double check_leapfrog(llama_model * model, const std::vector<llama_token>
         ctx_params.n_threads       = 4;
         ctx_params.n_threads_batch = 4;
         ctx_params.n_ubatch        = 32;
-        set_leapfrog(i == 0 ? "0" : "1");
+        set_env("LLAMA_LEAPFROG", i == 0 ? "0" : "1");
+        if (sync_experts) {
+            set_env("GGML_META_SYNC_EXPERTS", "1");
+        }
         llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
-        set_leapfrog(env_old.c_str());
+        set_env("LLAMA_LEAPFROG", env_old);
+        set_env("GGML_META_SYNC_EXPERTS", env_sync_old);
         if (!lctx) {
             return INFINITY;
         }
@@ -2024,7 +2037,10 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         }
 
                         if (!encode && dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && !dc.experts) {
-                            const double nmse_leapfrog = check_leapfrog(model_and_ctx_dev.first.get(), tokens);
+                            double nmse_leapfrog = check_leapfrog(model_and_ctx_dev.first.get(), tokens, /*sync_experts =*/ false);
+                            if (moe) {
+                                nmse_leapfrog = std::max(nmse_leapfrog, check_leapfrog(model_and_ctx_dev.first.get(), tokens, /*sync_experts =*/ true));
+                            }
                             LOG_INF("%s: leapfrog: NMSE = %.2e\n", __func__, nmse_leapfrog);
                             if (!(nmse_leapfrog <= 1e-8)) {
                                 if (test_ok) {
