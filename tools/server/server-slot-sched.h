@@ -273,6 +273,9 @@ struct server_slot_sched {
     // the memory can only be copied as a whole: the donor must end a batch exactly at the end of the shared tokens
     bool donor_exact = false;
 
+    // every slot has a KV stream of its own (no unified KV), so which slots are busy decides how many batches a token takes
+    bool separate_streams = false;
+
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
 

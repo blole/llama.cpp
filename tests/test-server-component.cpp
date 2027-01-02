@@ -806,9 +806,47 @@ static void test_server_slot_sched_save(testing & t) {
     t.assert_true("no message spans", !is_saved(600, 900));
 }
 
+static void test_server_slot_sched_streams(testing & t) {
+    server_prompt empty;
+    server_prompt used;
+    used.tokens = server_tokens(llama_tokens(10, 1), false);
+
+    server_slot_sched sched;
+    sched.separate_streams = true;
+
+    // busy: 'B', idle with a prompt: 'i', empty: '.'; the lower ids were used longer ago
+    auto pick = [&](const std::string & state) {
+        std::vector<server_slot_info> slots(state.size());
+        for (size_t i = 0; i < state.size(); i++) {
+            slots[i].id            = i;
+            slots[i].is_processing = state[i] == 'B';
+            slots[i].t_last_used   = i;
+            slots[i].prompt        = state[i] == '.' ? &empty : &used;
+        }
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = server_tokens(llama_tokens(10, 2), false);
+        return sched.select(slots, task, {}, nullptr).id_slot;
+    };
+
+    t.assert_equal("nothing runs: the oldest",          0, pick("iiii"));
+    t.assert_equal("two are always evenly spaced",      0, pick("iiBi"));
+    t.assert_equal("a third one between two",           1, pick("BiBi"));
+    t.assert_equal("a third one next to two",           1, pick("iiBB"));
+    t.assert_equal("with a distance of two",            1, pick("iiiBiB"));
+    t.assert_equal("no slot fits: the oldest",          1, pick("BiiB"));
+    t.assert_equal("the hole in a longer row",          3, pick("iBBiBB"));
+    t.assert_equal("an empty slot before a better one", 0, pick(".iBB"));
+    t.assert_equal("the better one of two empty ones",  1, pick("..BB"));
+    t.assert_equal("nothing is free",                  -1, pick("BBBB"));
+
+    sched.separate_streams = false;
+    t.assert_equal("one stream for all: the oldest",    0, pick("iiBB"));
+}
+
 static void test_server_slot_sched(testing & t) {
     t.test("donor", test_server_slot_sched_donor);
     t.test("save", test_server_slot_sched_save);
+    t.test("streams", test_server_slot_sched_streams);
 }
 
 //
