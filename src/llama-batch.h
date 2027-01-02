@@ -226,7 +226,8 @@ public:
     llama_ubatch split_simple(uint32_t n_ubatch);
 
     // make ubatches of equal-length sequences sets
-    // if sequential == true, the tokens in the ubatch will have increasing sequential sequence ids
+    // if sequential == true, the sequence ids in the ubatch will be increasing and evenly spaced, f.ex. 0, 2, 4,
+    //   so that a view with a stride can hold their streams
     // n_keep_tail = minimum trailing tokens of a seq that must land in the same ubatch
     llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail);
 

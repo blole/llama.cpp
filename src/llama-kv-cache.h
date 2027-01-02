@@ -37,7 +37,7 @@ public:
         // data for ggml_set_rows
         using idx_vec_t = std::vector<uint32_t>;
 
-        // number of streams: ns = s1 - s0 + 1
+        // first and last stream, the ns streams between them are evenly spaced
         uint32_t s0;
         uint32_t s1;
 
@@ -65,6 +65,11 @@ public:
 
         size_t n_stream() const {
             return strm.size();
+        }
+
+        // distance between two streams, 1 when they are neighbours
+        uint32_t stream_step() const {
+            return n_stream() > 1 ? (s1 - s0)/(n_stream() - 1) : 1;
         }
 
         bool empty() const {

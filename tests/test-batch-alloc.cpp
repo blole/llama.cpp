@@ -697,6 +697,37 @@ static void test_split(testing & t) {
         t.assert_equal(6u, ba.get_n_used());
     });
 
+    t.test("split_equal_sequential_spacing", [&](testing & t) {
+        // the seq ids in the batch, and those of each ubatch
+        const std::vector<std::pair<std::vector<llama_seq_id>, std::vector<std::vector<llama_seq_id>>>> cases = {
+            { { 0, 1, 2, 3 },       { { 0, 1, 2, 3 } } },
+            { { 0, 2 },             { { 0, 2 } } },
+            { { 3, 0 },             { { 0, 3 } } },
+            { { 1, 3, 5 },          { { 1, 3, 5 } } },
+            { { 0, 1, 3 },          { { 0, 1 }, { 3 } } },
+            { { 0, 3, 4, 5, 6, 7 }, { { 3, 4, 5, 6, 7 }, { 0 } } },
+        };
+
+        for (const auto & [seq_ids, expected] : cases) {
+            batch_builder bb(2, nullptr, 8);
+            for (const llama_seq_id seq_id : seq_ids) {
+                bb.add(0, {seq_id}, true);
+            }
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+
+            for (const auto & ids : expected) {
+                llama_ubatch ub = ba.split_equal(8, true, 0);
+                t.assert_equal((uint32_t) ids.size(), ub.n_tokens);
+                for (size_t s = 0; s < ids.size() && s < ub.n_tokens; ++s) {
+                    t.assert_equal(ids[s], ub.seq_id[s][0]);
+                }
+            }
+            t.assert_equal(0u, ba.split_equal(8, true, 0).n_tokens);
+        }
+    });
+
     t.test("split_equal_coupled", [&](testing & t) {
         batch_builder bb;
         bb.add(0, {0, 1}, false);

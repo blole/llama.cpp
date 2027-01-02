@@ -1324,6 +1324,56 @@ static double check_leapfrog(llama_model * model, const std::vector<llama_token>
     return nmse(logits[0], logits[1]);
 }
 
+// Two chats in streams that are not neighbours share their batches through views with a stride,
+// which must not change the results. Returns the NMSE, or infinity if something failed.
+static double check_spaced_streams(llama_model * model, const std::vector<llama_token> & tokens) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_steps = 4;
+    const uint32_t n_past  = tokens.size()/2;
+
+    std::vector<float> logits[2];
+    for (int i = 0; i < 2; i++) {
+        const llama_seq_id seq_ids[2] = { i == 0 ? 0 : 1, i == 0 ? 1 : 3 };
+
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx           = 0;
+        ctx_params.n_threads       = 4;
+        ctx_params.n_threads_batch = 4;
+        ctx_params.n_ubatch        = 64;
+        ctx_params.n_seq_max       = 4;
+        ctx_params.kv_unified      = false;
+        llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+        if (!lctx) {
+            return INFINITY;
+        }
+
+        // the chats read different tokens, so that mixing them up shows
+        common_batch batch(lctx.get());
+        for (uint32_t step = 0; step <= n_steps; step++) {
+            const uint32_t pos0 = step == 0 ? 0 : n_past + step - 1;
+            const uint32_t pos1 = n_past + step;
+
+            batch.clear();
+            for (int c = 0; c < 2; c++) {
+                for (uint32_t pos = pos0; pos < pos1; pos++) {
+                    batch.add(tokens[c == 0 ? pos : tokens.size() - 1 - pos], pos, seq_ids[c], pos + 1 == pos1);
+                }
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return INFINITY;
+            }
+            for (uint32_t c = 1; c <= 2; c++) {
+                const float * logits_ith = llama_get_logits_ith(lctx.get(), c*(pos1 - pos0) - 1);
+                if (logits_ith == nullptr) {
+                    return INFINITY;
+                }
+                logits[i].insert(logits[i].end(), logits_ith, logits_ith + n_vocab);
+            }
+        }
+    }
+    return nmse(logits[0], logits[1]);
+}
+
 static bool check_causal_attn_toggle(
         llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens) {
     const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
@@ -1979,6 +2029,17 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             if (!(nmse_leapfrog <= 1e-8)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (leapfrog)";
+                                }
+                                test_ok = false;
+                            }
+                        }
+
+                        if (!encode && !dc.experts) {
+                            const double nmse_spaced = check_spaced_streams(model_and_ctx_dev.first.get(), tokens);
+                            LOG_INF("%s: spaced streams: NMSE = %.2e\n", __func__, nmse_spaced);
+                            if (!(nmse_spaced <= 1e-8)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (streams)";
                                 }
                                 test_ok = false;
                             }
