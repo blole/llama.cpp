@@ -1337,6 +1337,44 @@ static double check_leapfrog(llama_model * model, const std::vector<llama_token>
     return nmse(logits[0], logits[1]);
 }
 
+// The largest logits of these tokens must be the same ones whether only they or all logits are copied.
+static bool check_top_logits(llama_context * lctx, const std::vector<int32_t> & idxs, uint32_t n_vocab) {
+    struct top_t {
+        int32_t idx;
+        std::vector<llama_token> ids;
+        std::vector<float>       vals;
+    };
+    std::vector<top_t> tops;
+    for (const int32_t k : { 1, 8, 5 }) {
+        for (const int32_t idx : idxs) {
+            const llama_token * ids  = nullptr;
+            const float       * vals = nullptr;
+            const int32_t n = llama_get_logits_top_k_ith(lctx, idx, k, &ids, &vals);
+            if (n != 0 && n != k) {
+                return false;
+            }
+            tops.push_back({ idx, std::vector<llama_token>(ids, ids + n), std::vector<float>(vals, vals + n) });
+        }
+    }
+    for (const auto & top : tops) {
+        const float * logits = llama_get_logits_ith(lctx, top.idx);
+        if (logits == nullptr) {
+            return false;
+        }
+        for (size_t l = 0; l < top.ids.size(); l++) {
+            if (top.ids[l] < 0 || (uint32_t) top.ids[l] >= n_vocab || logits[top.ids[l]] != top.vals[l]) {
+                return false;
+            }
+        }
+        std::vector<float> sorted(logits, logits + n_vocab);
+        std::sort(sorted.begin(), sorted.end(), std::greater<float>());
+        if (!std::equal(top.vals.begin(), top.vals.end(), sorted.begin())) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Two chats in streams that are not neighbours share their batches through views with a stride,
 // which must not change the results. Returns the NMSE, or infinity if something failed.
 static double check_spaced_streams(llama_model * model, const std::vector<llama_token> & tokens) {
@@ -1373,6 +1411,9 @@ static double check_spaced_streams(llama_model * model, const std::vector<llama_
                 }
             }
             if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return INFINITY;
+            }
+            if (!check_top_logits(lctx.get(), { int32_t(pos1 - pos0) - 1, int32_t(2*(pos1 - pos0)) - 1 }, n_vocab)) {
                 return INFINITY;
             }
             for (uint32_t c = 1; c <= 2; c++) {
