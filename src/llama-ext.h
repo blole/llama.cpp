@@ -197,6 +197,7 @@ struct llama_test_moe_cache_host_info {
     size_t  large_hits;      // expert tensors that large batches uploaded from the host tier
     size_t  large_misses;    // and from the model files
     size_t  n_graph_lookups; // layers whose experts the host looked up within a graph
+    size_t  n_swapped;       // experts that were copied from the devices to the host tier
 };
 
 LLAMA_API llama_test_moe_cache_host_info llama_test_get_moe_cache_host_info(const struct llama_context * ctx);

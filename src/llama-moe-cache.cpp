@@ -75,6 +75,7 @@ struct moe_cache_lru {
     int32_t tail[n_class];
     std::vector<int8_t>  list_of; // [n_slots] class list of the slot
     int32_t n_filled = 0;         // slots that hold an expert
+    std::vector<uint8_t> busy;    // [n_slots] 1 if the slot must keep its expert for now, see exchange
 
     std::vector<float>   crf;      // [n_layer*n_expert]
     std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
@@ -118,14 +119,11 @@ struct moe_cache_lru {
         tail[0] = n_slots - 1;
         list_of.assign(n_slots, 0);
         n_filled = 0;
+        busy.assign(n_slots, 0);
     }
 
-    // move slot s to the most recently used end of list c
-    void move(int32_t s, int c) {
+    void unlink(int32_t s) {
         const int from = list_of[s];
-        if (from == c && s == tail[from]) {
-            return;
-        }
         if (prev[s] >= 0) {
             next[prev[s]] = next[s];
         } else {
@@ -136,6 +134,15 @@ struct moe_cache_lru {
         } else {
             tail[from] = prev[s];
         }
+    }
+
+    // move slot s to the most recently used end of list c
+    void move(int32_t s, int c) {
+        const int from = list_of[s];
+        if (from == c && s == tail[from]) {
+            return;
+        }
+        unlink(s);
 
         prev[s] = tail[c];
         next[s] = -1;
@@ -208,17 +215,18 @@ struct moe_cache_lru {
         return seen[key_expert(key)] == seen_gen;
     }
 
-    // the least recently used slot of list c that this plan() does not select, -1 if none
+    // the least recently used slot of list c that is not busy and that this plan() does not select, -1 if none
     int32_t candidate(int c, int32_t il) const {
         for (int32_t s = head[c]; s >= 0; s = next[s]) {
-            if (!is_selected(il, key_of[s])) {
+            if (!busy[s] && !is_selected(il, key_of[s])) {
                 return s;
             }
         }
         return -1;
     }
 
-    int32_t victim(int32_t il) const {
+    // -1 if no slot can be replaced
+    int32_t find_victim(int32_t il) const {
         int32_t res = -1;
         double res_score = -1.0;
         for (int c = 0; c < n_class; ++c) {
@@ -237,6 +245,11 @@ struct moe_cache_lru {
                 res_score = score;
             }
         }
+        return res;
+    }
+
+    int32_t victim(int32_t il) const {
+        const int32_t res = find_victim(il);
         if (res < 0) {
             GGML_ABORT("no MoE cache victim");
         }
@@ -262,10 +275,47 @@ struct moe_cache_lru {
         move(s, class_of(key));
     }
 
+    // take the expert out of slot s, which is then the first unused one
+    void clear(int32_t s) {
+        GGML_ASSERT(key_of[s] >= 0);
+        slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+        key_of[s] = -1;
+        unlink(s);
+        prev[s] = -1;
+        next[s] = head[0];
+        if (head[0] >= 0) {
+            prev[head[0]] = s;
+        } else {
+            tail[0] = s;
+        }
+        head[0]    = s;
+        list_of[s] = 0;
+        n_filled--;
+    }
+
+    // continue with the use statistics that another cache has for an expert, its age stays the same
+    void adopt(const moe_cache_lru & other, int32_t il, int32_t key) {
+        crf[key]      = other.crf[key];
+        last_use[key] = clock[il] - (other.clock[il] - other.last_use[key]);
+    }
+
     struct fill {
         int32_t expert;
         int32_t slot;
+        int32_t old = -1; // key of the expert that was in the slot
     };
+
+    // the experts that are selected now, for the callers that do not plan()
+    template <typename F>
+    void select(size_t n, F && expert) {
+        if (++seen_gen == 0) {
+            std::fill(seen.begin(), seen.end(), 0);
+            seen_gen = 1;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            seen[expert(i)] = seen_gen;
+        }
+    }
 
     // give a slot to each expert selected by ids (n_tokens tokens) in layer il
     // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
@@ -361,9 +411,10 @@ struct moe_cache_lru {
         // so consecutive experts often get consecutive slots and one upload
         std::sort(misses.begin(), misses.end());
         for (int32_t e : misses) {
-            const int32_t s = victim(il);
+            const int32_t s   = victim(il);
+            const int32_t old = key_of[s];
             assign(s, il, e);
-            fills.push_back({ e, s });
+            fills.push_back({ e, s, old });
         }
         clock[il] += n_tokens;
         return true;
@@ -1229,6 +1280,12 @@ struct llama_moe_cache::impl {
         moe_cache_lru host_lru;
         std::vector<uint32_t> host_valid; // of each slot of the host tier: bit ip is set if it has the data of expert tensor ip
 
+        // LLAMA_MOE_CACHE_SWAP: an expert that leaves the devices takes the place in the host tier of the one that they get for it,
+        // so that the host tier has few of the experts that the devices have too
+        bool swap = false;
+        std::vector<int32_t> swap_in;     // slots of the host tier whose experts the devices got at the last lookup
+        std::vector<int32_t> swap_out[2]; // slots of the host tier that the devices write to since the last lookup, and since the one before
+
         uint32_t host_valid_all() const {
             return (uint32_t) ((1ull << ref.size()) - 1);
         }
@@ -1309,6 +1366,11 @@ struct llama_moe_cache::impl {
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
     host_stats stats_host;
+    struct {
+        size_t copied  = 0; // experts that left the devices for the host tier
+        size_t twice   = 0; // that it had already
+        size_t dropped = 0; // that it had no slot for
+    } stats_swap;
     stats stats_tier;  // expert tensors uploaded for large batches: hits are in the host tier, misses are read from the model files
 
     std::vector<device> devices;
@@ -1323,6 +1385,7 @@ struct llama_moe_cache::impl {
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
     std::vector<moe_cache_lru::fill> host_fills;
+    std::vector<int32_t> host_out; // the slot of the host tier that each fill copies the old expert to, -1 if none, see exchange
     std::vector<int32_t> host_ids;
     std::vector<uint8_t> host_miss;
 
@@ -2469,12 +2532,13 @@ struct llama_moe_cache::impl {
 
     // the rows of the result of build_host_lookup
     static int64_t host_lookup_rows(const group & g) {
-        return 2 + 2*(int64_t) g.ref.size();
+        return 2 + (g.swap ? 4 : 2)*(int64_t) g.ref.size();
     }
 
     // the lookup of the selected experts of a layer by the host, within the graph: I32 [n_ids, 2 + 2*n_tensors]
     // the slot of each selected expert (-1 if the host leaves it out, because a device keeps it), if it has to be copied to that slot (else -1),
     // then for each expert tensor the addresses to copy from (I64)
+    // with group::swap also for each expert tensor the addresses to copy the expert to that is in the slot until then, 0 for none
     ggml_tensor * build_host_lookup(ggml_context * ctx, const group & g, int32_t il, ggml_tensor * ids, int64_t n_tokens) {
         ggml_tensor * args[] = { ids, g.banks[0] };
         ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ggml_nelements(ids), host_lookup_rows(g), 1, 1, args, 2, nullptr, 1,
@@ -2487,10 +2551,11 @@ struct llama_moe_cache::impl {
     }
 
     // the devices copy the experts that build_host_lookup found missing to the cached experts of tensor ip, see build_fill
-    ggml_tensor * build_host_fill(ggml_context * ctx, int32_t ip, ggml_tensor * cached, ggml_tensor * lookup) const {
+    ggml_tensor * build_host_fill(ggml_context * ctx, const group & g, int32_t ip, ggml_tensor * cached, ggml_tensor * lookup) const {
         ggml_tensor * res = ggml_custom_inplace(ctx, lookup, &cached, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
         res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // the experts are the rows
         res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = 2 + 2*ip;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 7] = g.swap ? 2 + 2*(int32_t) g.ref.size() + 2*ip : 0;
         return res;
     }
 
@@ -2545,8 +2610,11 @@ struct llama_moe_cache::impl {
 
         const group & gt       = host_tier(g);
         const bool    use_tier = gt.n_host_slots > 0;
+        if (g.swap) {
+            exchange(pil, g, c.n_ids/n_used);
+        }
         if (use_tier && !fills.empty()) {
-            if (!prepare_host_cache(pil, g, fills)) {
+            if (!g.swap && !prepare_host_cache(pil, g, fills)) {
                 GGML_ABORT("the host tier of the MoE cache is too small for the experts selected in layer %d", c.il);
             }
             reads.clear();
@@ -2571,11 +2639,16 @@ struct llama_moe_cache::impl {
             slots[i] = layers[pil].resident != nullptr && layers[pil].resident[e] ? -1 : slot_map[e];
             copy[i]  = -1;
         }
+        int64_t * addr_out = addr + l.experts.size()*c.n_ids; // with g.swap
         size_t bytes = 0;
-        for (const auto & f : fills) {
+        for (size_t k = 0; k < fills.size(); ++k) {
+            const auto & f = fills[k];
             // each missing expert is copied once, also if several tokens select it
             const int64_t i = std::find(ids.begin(), ids.end(), f.expert) - ids.begin();
             copy[i] = f.expert;
+            for (size_t ip = 0; g.swap && ip < l.experts.size(); ++ip) {
+                addr_out[ip*c.n_ids + i] = host_out[k] >= 0 ? (intptr_t) g.host_slot(ip, host_out[k]) : 0;
+            }
             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                 const ggml_tensor * w = l.experts[ip];
                 const uint8_t * src = use_tier ? gt.host_slot(ip, gt.host_lru.slot_map[pil][f.expert]) : (const uint8_t *) w->data + f.expert*w->nb[2];
@@ -2587,6 +2660,105 @@ struct llama_moe_cache::impl {
         stats_small.hits   += n_hit;
         stats_small.misses += fills.size();
         stats_small.bytes  += bytes;
+    }
+
+    // the host tier for the experts that the devices get by fills, in place of prepare_host_cache(), and where the ones go that they give up for them
+    // the next lookup comes after the sum of this layer over the devices, so after they have read all their new experts.
+    // But a device can still be writing the old ones then: only the lookup after that knows that they are there,
+    // because each device has called the one between, after its copies
+    void exchange(int32_t il, group & g, int64_t n_tokens) {
+        moe_cache_lru & lru = g.host_lru;
+        lru.clock[il] += n_tokens;
+
+        for (int32_t s : g.swap_out[1]) {
+            lru.busy[s] = 0;
+        }
+        g.swap_out[1].swap(g.swap_out[0]);
+        g.swap_out[0].clear();
+
+        // the devices have these, unless this lookup takes their slots
+        for (int32_t s : g.swap_in) {
+            const int32_t key = lru.key_of[s];
+            if (key >= 0 && !lru.busy[s] && g.lru.slot_map[lru.key_layer(key)][lru.key_expert(key)] < g.lru.n_slots) {
+                lru.clear(s);
+                g.host_valid[s] = 0;
+            }
+        }
+        g.swap_in.clear();
+        if (fills.empty()) {
+            return;
+        }
+
+        lru.select(fills.size(), [&](size_t i) { return fills[i].expert; });
+        host_miss.assign(fills.size(), 0);
+        for (size_t i = 0; i < fills.size(); ++i) {
+            const int32_t e   = fills[i].expert;
+            const int32_t key = lru.make_key(il, e);
+            lru.adopt(g.lru, il, key);
+            int32_t s = lru.slot_map[il][e];
+            if (s >= lru.n_slots) {
+                s = lru.victim(il);
+                lru.assign(s, il, e);
+                g.host_valid[s] = 0;
+            }
+            // an expert that may still be on its way is read from the model file, which has the same data
+            host_miss[i]    = lru.busy[s] || g.host_valid[s] != g.host_valid_all();
+            g.host_valid[s] = g.host_valid_all();
+            stats_host.hits   += host_miss[i] == 0;
+            stats_host.misses += host_miss[i] != 0;
+            g.swap_in.push_back(s);
+        }
+
+        // always keep enough slots for the next lookup
+        const size_t n_out_max = lru.n_slots - swap_slots(g);
+        host_out.assign(fills.size(), -1);
+        for (size_t i = 0; i < fills.size(); ++i) {
+            const int32_t key = fills[i].old;
+            if (key < 0) {
+                continue;
+            }
+            const int32_t kl = lru.key_layer(key);
+            const int32_t e  = lru.key_expert(key);
+            int32_t s = lru.slot_map[kl][e];
+            if (s < lru.n_slots && g.host_valid[s] == g.host_valid_all()) {
+                stats_swap.twice++;
+                continue;
+            }
+            if (s >= lru.n_slots) {
+                s = g.swap_out[0].size() + g.swap_out[1].size() < n_out_max ? lru.find_victim(il) : -1;
+                if (s < 0) {
+                    stats_swap.dropped++;
+                    continue;
+                }
+                lru.adopt(g.lru, kl, key);
+                lru.assign(s, kl, e);
+            }
+            g.host_valid[s] = g.host_valid_all();
+            lru.busy[s] = 1;
+            g.swap_out[0].push_back(s);
+            host_out[i] = s;
+            stats_swap.copied++;
+        }
+    }
+
+    // for the other uses of the host tier, once the graphs with a lookup are done: the devices have written everything
+    static void end_exchange(group & g) {
+        for (auto & slots : g.swap_out) {
+            for (int32_t s : slots) {
+                g.host_lru.busy[s] = 0;
+            }
+            slots.clear();
+        }
+    }
+
+    // the slots of the host tier that a lookup can need with group::swap: for the new experts, and for the same of the lookup before,
+    // whose slots are free only after it
+    static int32_t swap_slots(const group & g) {
+        return std::min<int64_t>(g.n_host_slots, 2*max_swap_ids(g));
+    }
+
+    static int64_t max_swap_ids(const group & g) {
+        return std::min<int64_t>(g.lru.n_expert, g.n_host_slots/4);
     }
 
     // the calls for the groups that the devices do not look up themselves
@@ -2637,7 +2809,7 @@ struct llama_moe_cache::impl {
         for (const group & g : groups) {
             n_tensors = std::max(n_tensors, g.ref.size());
         }
-        const size_t size = GGML_PAD(max_in_graph*n_expert_used*sizeof(int32_t), 64) + GGML_PAD((2 + 2*n_tensors)*max_in_graph*n_expert_used*sizeof(int32_t), 64);
+        const size_t size = GGML_PAD(max_in_graph*n_expert_used*sizeof(int32_t), 64) + GGML_PAD((2 + 4*n_tensors)*max_in_graph*n_expert_used*sizeof(int32_t), 64);
         hl.calls.resize(layers.size()*max_in_graph);
         if (!no_alloc) {
             hl.buf.reset(ggml_backend_buft_alloc_buffer(buft, hl.calls.size()*size));
@@ -2657,20 +2829,26 @@ struct llama_moe_cache::impl {
             if (!use[ig]) {
                 continue;
             }
+            const char * env_swap = getenv("LLAMA_MOE_CACHE_SWAP");
+            g.swap = env_swap != nullptr && atoi(env_swap) != 0 && g.n_host_slots > 0 && g.host_ig < 0;
+            if (g.swap && max_host_lookup(g) < 1) {
+                LLAMA_LOG_WARN("%s: %zu layers: the host tier has too few slots (%d), LLAMA_MOE_CACHE_SWAP is ignored\n", __func__, g.layers.size(), g.n_host_slots);
+                g.swap = false;
+            }
             ggml_context_ptr ctx = init_ctx(2 + g.ref.size());
             ggml_tensor * sel    = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_expert_used);
             ggml_tensor * lookup = build_host_lookup(ctx.get(), g, g.layers.front(), sel, 1);
             bool ok = ggml_backend_supports_op(devices[g.id].backend, lookup);
             for (size_t ip = 0; ok && ip < g.ref.size(); ++ip) {
-                ok = ggml_backend_supports_op(devices[g.id].backend, build_host_fill(ctx.get(), (int32_t) ip, g.banks[ip], lookup));
+                ok = ggml_backend_supports_op(devices[g.id].backend, build_host_fill(ctx.get(), g, (int32_t) ip, g.banks[ip], lookup));
             }
             if (!ok) {
                 LLAMA_LOG_DEBUG("%s: %zu layers: the devices cannot copy the experts within the graph\n", __func__, g.layers.size());
                 continue;
             }
             g.host_lookup = true;
-            LLAMA_LOG_INFO("%s: %zu layers: the host looks up the experts of ubatches of up to %d tokens within the graph\n", __func__, g.layers.size(),
-                (int) max_host_lookup(g));
+            LLAMA_LOG_INFO("%s: %zu layers: the host looks up the experts of ubatches of up to %d tokens within the graph%s\n", __func__, g.layers.size(),
+                (int) max_host_lookup(g), g.swap ? ", experts switch places with the host tier" : "");
         }
     }
 
@@ -2681,6 +2859,9 @@ struct llama_moe_cache::impl {
     }
 
     int64_t max_host_lookup(const group & g) const {
+        if (g.swap) {
+            return std::min(max_host_lookup(g, n_expert_used), max_swap_ids(g) >= g.lru.n_expert ? (int64_t) max_in_graph : max_swap_ids(g)/n_expert_used);
+        }
         return max_host_lookup(g, n_expert_used);
     }
 
@@ -3098,6 +3279,7 @@ struct llama_moe_cache::impl {
         if (g.n_host_slots == 0) {
             return false;
         }
+        end_exchange(g);
 
         host_ids.clear();
         host_ids.reserve(device_fills.size());
@@ -3157,6 +3339,7 @@ struct llama_moe_cache::impl {
     // they evict nothing else, so a large batch does not remove the experts used in generation from both caches
     // a replaced slot has no upload pending: large batches copy its expert on the device
     void fill_host_slots(group & tier, int32_t il, int64_t first, int64_t end) {
+        end_exchange(tier);
         moe_cache_lru & lru   = tier.host_lru;
         const int32_t * slots = lru.slot_map[il];
         int32_t scan = 0;
@@ -3882,6 +4065,10 @@ struct llama_moe_cache::impl {
                 stats_host.hits, stats_host.misses, stats_host.fallback_experts,
                 n_host > 0 ? 100.0*stats_host.hits/n_host : 0.0, stats_host.reads, stats_host.bytes/1024.0/1024.0);
         }
+        if (stats_swap.copied + stats_swap.twice + stats_swap.dropped > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: experts that left the devices: %zu copied to the host tier, %zu were there, %zu dropped\n",
+                stats_swap.copied, stats_swap.twice, stats_swap.dropped);
+        }
         for (const device & d : devices) {
             if (d.borrow.ig >= 0) {
                 LLAMA_LOG_INFO("llama_moe_cache: %s compute buffer: %zu layers, %d slots, filled %lld times\n", ggml_backend_buft_name(d.buft),
@@ -4064,7 +4251,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         g.cb(lookup, "ffn_moe_slots", il);
         for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
             if (w != nullptr) {
-                lookup = pimpl->build_host_fill(ctx0, pimpl->find_binding(w, il)->ip, pimpl->get_experts(w, il), lookup);
+                lookup = pimpl->build_host_fill(ctx0, pimpl->groups[ig], pimpl->find_binding(w, il)->ip, pimpl->get_experts(w, il), lookup);
                 ggml_backend_sched_set_tensor_backend(g.sched, lookup, backend);
             }
         }
@@ -4293,6 +4480,7 @@ llama_test_moe_cache_host_info llama_moe_cache::host_info() const {
     res.large_hits    = pimpl->stats_tier.hits;
     res.large_misses  = pimpl->stats_tier.misses;
     res.n_graph_lookups = pimpl->hl.n_lookups;
+    res.n_swapped       = pimpl->stats_swap.copied;
     return res;
 }
 
