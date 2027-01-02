@@ -123,9 +123,10 @@ extern "C" {
     // the KV cache) is there when the second one reads it.
     //   if (_begin(b)) { compute the first graph; _next(b); compute the second graph; _end(b); }
     // The first graph is only kept until the second one comes. If the two can't take turns they run one after the other.
-    // _begin returns false if the devices can't reduce beside their computing.
+    // _begin returns false if the devices can't reduce beside their computing, _next if the first graph could not be kept.
+    // A pair of graphs that both come again are not split again, if no other graph was allocated since.
     GGML_API bool             ggml_backend_meta_leapfrog_begin(ggml_backend_t meta_backend);
-    GGML_API void             ggml_backend_meta_leapfrog_next (ggml_backend_t meta_backend);
+    GGML_API bool             ggml_backend_meta_leapfrog_next (ggml_backend_t meta_backend);
     GGML_API enum ggml_status ggml_backend_meta_leapfrog_end  (ggml_backend_t meta_backend);
 
     // copy n matrices of src, from matrix i_src on, to dst, from matrix i_dst on, each device copies its slice
