@@ -2801,6 +2801,7 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
 
+    ggml_step_prof("meta");
     if (mode == GGML_BACKEND_META_BUILD_AND_SUBMIT) {
         backend_ctx->select_split_plan(cgraph->uid);
     }
@@ -3790,7 +3791,9 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(
         ~threads_guard_t() { if (threads) { threads->end(); } }
     } threads_guard(threads);
 
+    ggml_step_prof(needs_rebuild ? "metabuilt" : "metasame");
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
+        if (i == 1) { ggml_step_prof("first"); }
         submit.i = i;
         if (threads) {
             const ggml_status status = threads->run(submit_t::run, &submit);
