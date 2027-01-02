@@ -39,6 +39,7 @@ Its history is never rewritten.
 | The same with large sums in 8 bits, for a slow network | [74](https://github.com/blole/llama.cpp/pull/74) | not offered | `GGML_RPC_WIRE=q8-all` in the client; slightly less exact |
 | Draft only while few chats write at once | [53](https://github.com/blole/llama.cpp/pull/53) | not offered | `--spec-draft-max-slots` |
 | Any two chats share a batch with a cache per chat, not only those in neighbouring slots | [98](https://github.com/blole/llama.cpp/pull/98) | not offered | always on |
+| A piece of a batch never has more chats than `--ubatch-size` | [107](https://github.com/blole/llama.cpp/pull/107) | not offered | always on |
 | With a cache per chat, a new chat gets the slot that is computed in one batch with the busy ones | [101](https://github.com/blole/llama.cpp/pull/101) | not offered | always on |
 | Faster writing with a quantized chat cache | [31](https://github.com/blole/llama.cpp/pull/31) | [35868](https://github.com/ggml-org/llama.cpp/pull/35868) at a1d25191b | always on |
 | Qwen4: read only the picked parts of a long chat | [15](https://github.com/blole/llama.cpp/pull/15) | not offered | always on without an RTX card or over RPC |
