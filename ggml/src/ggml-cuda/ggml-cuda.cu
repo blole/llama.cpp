@@ -2541,11 +2541,15 @@ struct ggml_cuda_op_prof {
                 fprintf(stderr, "OPPROF {\"op\":\"%s\",\"n\":%d,\"ms\":%.3f}\n", label.c_str(), sum.first, sum.second);
             }
             sums.clear();
+            fprintf(stderr, "OPPROF {\"op\":\"launching, all devices\",\"n\":%d,\"ms\":%.3f}\n", n_launch.exchange(0), launch_us.exchange(0)/1000.0);
             ctx = nullptr;
         }
     }
 
-    void mark(ggml_backend_cuda_context * c, const ggml_tensor * node) {
+    std::atomic<int64_t> launch_us{0}; // of all devices of this process
+    std::atomic<int>     n_launch{0};
+
+    void mark(ggml_backend_cuda_context * c, const ggml_tensor * node, const ggml_tensor * last = nullptr) {
         if (!on || c != ctx) {
             return;
         }
@@ -2558,6 +2562,10 @@ struct ggml_cuda_op_prof {
         std::string label;
         if (node != nullptr) {
             label = std::string(ggml_op_name(node->op)) + " " + node->name;
+            label = label.substr(0, label.find_last_not_of("0123456789") + 1);
+        } else if (last != nullptr) {
+            // until the next graph starts: the sum, with the waiting for the other devices
+            label = std::string("AFTER ") + ggml_op_name(last->op) + " " + last->name;
             label = label.substr(0, label.find_last_not_of("0123456789") + 1);
         }
         labels.push_back(label);
@@ -3107,8 +3115,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     g_op_prof.begin(cuda_ctx);
+    const int64_t t_launch = ggml_time_us();
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
-    g_op_prof.mark(cuda_ctx, nullptr);
+    g_op_prof.mark(cuda_ctx, nullptr, cgraph->n_nodes > 0 ? cgraph->nodes[cgraph->n_nodes - 1] : nullptr);
+    if (g_op_prof.on) {
+        g_op_prof.launch_us += ggml_time_us() - t_launch;
+        g_op_prof.n_launch++;
+    }
 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
