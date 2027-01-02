@@ -1181,6 +1181,16 @@ extern "C" {
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
+    // The k largest logits of the ith token and their token ids, in descending order, valid until the next decode.
+    // Returns k, or 0 if that is no faster than llama_get_logits_ith(), which has to be used then.
+    // With split mode tensor each device holds the logits of some tokens, and only its largest ones are copied.
+    LLAMA_API int32_t llama_get_logits_top_k_ith(
+            struct llama_context * ctx,
+                         int32_t   i,
+                         int32_t   k,
+             const llama_token  ** ids,
+                   const float  ** logits);
+
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
     // the embeddings for which llama_batch.logits[i] != 0 are stored contiguously

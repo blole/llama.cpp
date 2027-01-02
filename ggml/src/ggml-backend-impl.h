@@ -133,6 +133,12 @@ extern "C" {
     GGML_API bool ggml_backend_meta_copy_matrices_async(ggml_backend_t meta_backend,
             const struct ggml_tensor * src, int64_t i_src, struct ggml_tensor * dst, int64_t i_dst, int64_t n);
 
+    // the k largest values of each of the first n_rows rows of a matrix whose rows are split over the devices, and their
+    // indices, in descending order: each device selects and sends its own k largest ones. Waits for the result.
+    // returns false if the matrix is not split like that, for a large k or many rows, or if a device can't do it
+    GGML_API bool ggml_backend_meta_get_top_k(ggml_backend_t meta_backend, const struct ggml_tensor * tensor,
+            int64_t n_rows, int64_t k, int32_t * ids, float * vals);
+
     //
     // Backend (stream)
     //
