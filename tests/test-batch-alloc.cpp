@@ -697,6 +697,19 @@ static void test_split(testing & t) {
         t.assert_equal(6u, ba.get_n_used());
     });
 
+    t.test("split_equal_more_seqs_than_fit", [&](testing & t) {
+        batch_builder bb;
+        for (int i = 0; i < 3; ++i) {
+            bb.add(0, {i}, true);
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        t.assert_equal(2u, ba.split_equal(2, false, 0).n_tokens);
+        t.assert_equal(1u, ba.split_equal(2, false, 0).n_tokens);
+    });
+
     t.test("split_equal_sequential_spacing", [&](testing & t) {
         // the seq ids in the batch, and those of each ubatch
         const std::vector<std::pair<std::vector<llama_seq_id>, std::vector<std::vector<llama_seq_id>>>> cases = {
