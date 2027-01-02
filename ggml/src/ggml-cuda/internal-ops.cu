@@ -666,6 +666,64 @@ static __global__ void cache_save_lines(
     }
 }
 
+
+template <typename T>
+static __global__ void cache_save_lines2(
+        const int32_t * fills_ptr, const int64_t * out_ptr, char * host_ptr, const char * src_ptr, const int n, const int64_t row_size,
+        const int n_line, const int line_size, const int64_t host_pitch) {
+    const int32_t * GGML_CUDA_RESTRICT fills = fills_ptr;
+    const int64_t * GGML_CUDA_RESTRICT out   = out_ptr;
+    const char    * GGML_CUDA_RESTRICT src   = src_ptr;
+
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const uint32_t i0 = blockIdx.x*blockDim.x + threadIdx.x;
+    const uint32_t di = gridDim.x*blockDim.x;
+
+    constexpr int block  = sizeof(int4);
+    constexpr int n_elem = block/sizeof(T);
+
+    const uint32_t n_col = line_size/block + (sizeof(T) == block ? 0 : 2);
+    const uint32_t n_all = n_line*n_col;
+
+    for (int k = 0; k < n; ++k) {
+        if (fills[n + k] < 0 || out[k] == 0) {
+            continue;
+        }
+        char       * d = host_ptr + out[k];
+        const char * s = src + fills[k]*row_size;
+
+        for (uint32_t i = i0; i < n_all; i += di) {
+            const uint32_t il     = i/n_col;
+            const int      ic     = (int) (i - il*n_col);
+            char         * line   = d + il*host_pitch;
+            const int      skew   = (int) ((uintptr_t) line & (block - 1));
+            const int      offs   = ic*block - skew;
+            const char   * s_line = s + (int64_t) il*line_size;
+            if (offs >= line_size) {
+                continue;
+            }
+            if (offs >= 0 && offs + block <= line_size) {
+                int4 v;
+                #pragma unroll
+                for (int e = 0; e < n_elem; ++e) {
+                    ((T *) &v)[e] = ((const T *) (s_line + offs))[e];
+                }
+                *(int4 *) (line + offs) = v;
+                continue;
+            }
+            #pragma unroll
+            for (int e = 0; e < n_elem; ++e) {
+                const int o = offs + e*(int) sizeof(T);
+                if (o >= 0 && o < line_size) {
+                    *(T *) (line + o) = *(const T *) (s_line + o);
+                }
+            }
+        }
+    }
+}
+
 // ggml_internal_cache_fill: copy rows from host memory to rows of a tensor
 // args: fills I32 [n, 2 or more]: the row of the tensor, then the row of the host memory to copy there, -1 for none
 //       rows  any type, the rows are the slices of dimension dim
@@ -804,7 +862,15 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     auto launch = [&](auto type) {
         using T = decltype(type);
         if (addr_out != nullptr) {
-            ggml_cuda_kernel_launch(cache_save_lines<T>, launch_params, fills, addr_out, const_cast<char *>(host), (const char *) out, n, row_size, n_line, line_size, host_pitch);
+            const char * e_mode = getenv("GGML_SAVE_MODE");
+            const char * e_blocks = getenv("GGML_SAVE_BLOCKS");
+            const int mode = e_mode ? atoi(e_mode) : 0;
+            const ggml_cuda_kernel_launch_params lp(dim3(e_blocks ? atoi(e_blocks) : CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+            if (mode == 0) {
+                ggml_cuda_kernel_launch(cache_save_lines<T>, lp, fills, addr_out, const_cast<char *>(host), (const char *) out, n, row_size, n_line, line_size, host_pitch);
+            } else {
+                ggml_cuda_kernel_launch(cache_save_lines2<T>, lp, fills, addr_out, const_cast<char *>(host), (const char *) out, n, row_size, (int) n_line, (int) line_size, host_pitch);
+            }
         }
         if (host_pitch == 0) {
             ggml_cuda_kernel_launch(cache_fill, launch_params, fills, addr, host, out, n, row_size, host_stride);

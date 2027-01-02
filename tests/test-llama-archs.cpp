@@ -1827,7 +1827,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     dev_configs.back().moe_resident_size = 900*1024;
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                     // the experts that leave the first GPU are copied back to the host tier
-                    dev_configs.emplace_back(devices_meta, "Resident experts, MoE cache, swaps", LLAMA_SPLIT_MODE_TENSOR, host_experts_overrides, 1536*1024, 0.0f, 1792*1024);
+                    dev_configs.emplace_back(devices_meta, "Resident experts, MoE cache, swaps", LLAMA_SPLIT_MODE_TENSOR, host_experts_overrides, 1536*1024, 0.0f, 10240*1024);
                     dev_configs.back().moe_resident_size = 900*1024;
                     dev_configs.back().moe_cache_swap = true;
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());

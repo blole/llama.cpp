@@ -1325,6 +1325,76 @@ static test_case borrow_case(size_t host_size = 0) {
     } };
 }
 
+// prof branch only: how long one fill takes, with the old rows copied to host memory and without
+static void bench_swap(ggml_backend_t backend, ggml_backend_dev_t dev, ggml_type type, std::array<int64_t, 3> ne, int axis) {
+    const int64_t n = ne[2];
+    std::array<int64_t, 3> nd = ne;
+    nd[axis] /= 2;
+    const size_t line_size = ggml_row_size(type, ne[0]);
+    const size_t row_size  = line_size*ne[1];
+
+    host_memory host;
+    uint8_t * host_data = host.alloc(dev, 2*n*row_size);
+    memset(host_data, 1, 2*n*row_size);
+
+    for (int with_out = 0; with_out < 2; with_out++) {
+        ggml_context_ptr ctx_ptr = make_context(16);
+        ggml_context *   ctx     = ctx_ptr.get();
+        ggml_tensor * dst    = ggml_new_tensor_3d(ctx, type, nd[0], nd[1], nd[2]);
+        ggml_tensor * fills  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n, 6);
+        ggml_tensor * filled = ggml_custom_inplace(ctx, fills, &dst, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+        set_host(filled, (const void *) (axis == 0 ? dst->nb[1] : nd[1]*line_size));
+        filled->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2;
+        filled->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) row_size;
+        filled->op_params[GGML_INTERNAL_OP_PARAMS + 4] = axis == 0 ? (int32_t) line_size : 0;
+        filled->op_params[GGML_INTERNAL_OP_PARAMS + 5] = 2;
+        filled->op_params[GGML_INTERNAL_OP_PARAMS + 7] = with_out ? 4 : 0;
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, filled);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx, backend));
+        GGML_ASSERT(buf);
+
+        for (const char * mode : { "0", "1" }) {
+            for (const char * blocks : { "2", "8", "32" }) {
+                if (!with_out && (*mode != '0' || *blocks != '2')) {
+                    continue;
+                }
+                setenv("GGML_SAVE_MODE", mode, 1);
+                setenv("GGML_SAVE_BLOCKS", blocks, 1);
+                printf("bench axis %d row %zu out %d mode %s blocks %-2s us:", axis, row_size/2, with_out, mode, blocks);
+                // n_fill rows are filled, n_out of them are copied out
+                for (std::array<int, 2> c : { std::array<int, 2>{0, 0}, {1, 0}, {8, 0}, {0, -1}, {1, 1}, {8, 8} }) {
+                    if (c[1] < 0 || (!with_out && c[1] > 0)) {
+                        continue;
+                    }
+                    std::vector<int32_t> list(6*n, 0);
+                    for (int64_t i = 0; i < n; i++) {
+                        list[i] = (int32_t) i;
+                        list[n + i] = i < c[0] ? 1 : -1;
+                        const int64_t addr[2] = { (intptr_t) (host_data + i*row_size), i < c[1] ? (intptr_t) (host_data + (n + i)*row_size) : 0 };
+                        memcpy((int64_t *) (list.data() + 2*n) + i, &addr[0], sizeof(int64_t));
+                        memcpy((int64_t *) (list.data() + 4*n) + i, &addr[1], sizeof(int64_t));
+                    }
+                    set_tensor(fills, list);
+                    const int n_rep = 100;
+                    for (int r = 0; r < 5; r++) {
+                        ggml_backend_graph_compute(backend, gf);
+                    }
+                    const int64_t t0 = ggml_time_us();
+                    for (int r = 0; r < n_rep; r++) {
+                        ggml_backend_graph_compute(backend, gf);
+                    }
+                    printf("  %d/%d %6.0f", c[0], c[1], (ggml_time_us() - t0)/(double) n_rep);
+                }
+                printf("\n");
+                fflush(stdout);
+            }
+        }
+    }
+    unsetenv("GGML_SAVE_MODE");
+    unsetenv("GGML_SAVE_BLOCKS");
+}
+
 int main(void) {
     ggml_backend_load_all();
     llama_backend_init();
@@ -1382,6 +1452,15 @@ int main(void) {
         ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
         if (!backend) {
             printf("%s: failed to init, skipped\n", ggml_backend_dev_name(dev));
+            continue;
+        }
+
+        if (getenv("SWAP_BENCH")) {
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                bench_swap(backend.get(), dev, GGML_TYPE_Q2_K,   { 2048, 512, 16 }, 1);
+                bench_swap(backend.get(), dev, GGML_TYPE_Q2_K,   { 2048, 512, 16 }, 0);
+                bench_swap(backend.get(), dev, GGML_TYPE_IQ4_XS, { 512, 2048, 16 }, 0);
+            }
             continue;
         }
 
