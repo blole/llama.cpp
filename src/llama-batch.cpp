@@ -835,7 +835,7 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         if (add) {
             cur_seq_set.push_back(seq_set[i]);
 
-            if (cur_seq_set.size() > n_ubatch) {
+            if (cur_seq_set.size() >= n_ubatch) {
                 break;
             }
         }
