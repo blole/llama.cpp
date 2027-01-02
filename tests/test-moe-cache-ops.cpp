@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +22,7 @@
 #include <functional>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 enum test_result {
@@ -447,8 +450,10 @@ static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std
 }
 
 // ggml_internal_cache_fill with addresses of the rows, and for some with an address that the old row goes to first
+// some of the rows arrive in host memory only after the start, late: the op waits for them
+// save: false for no addresses for the old rows
 // ne: of the rows in host memory, axis: the tensor has the second of 2 slices of them along it, -1: all of them
-static test_result test_swap(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, ggml_type type, std::array<int64_t, 3> ne, int axis) {
+static test_result test_swap(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, ggml_type type, std::array<int64_t, 3> ne, int axis, bool save, bool late) {
     ggml_context_ptr ctx_ptr = make_context(16);
     ggml_context *   ctx     = ctx_ptr.get();
 
@@ -459,7 +464,7 @@ static test_result test_swap(ggml_backend_t backend, ggml_backend_dev_t dev, std
         ne_dst[axis] /= 2;
     }
     ggml_tensor * dst    = ggml_new_tensor_3d(ctx, type, ne_dst[0], ne_dst[1], ne_dst[2]);
-    ggml_tensor * fills  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n, 6);
+    ggml_tensor * fills  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n, 8);
     ggml_tensor * filled = ggml_custom_inplace(ctx, fills, &dst, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
 
     const size_t line_size = ggml_row_size(type, ne[0]); // in host memory
@@ -472,7 +477,7 @@ static test_result test_swap(ggml_backend_t backend, ggml_backend_dev_t dev, std
     filled->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) row_size;
     filled->op_params[GGML_INTERNAL_OP_PARAMS + 4] = axis == 0 ? (int32_t) line_size : 0;
     filled->op_params[GGML_INTERNAL_OP_PARAMS + 5] = 2;
-    filled->op_params[GGML_INTERNAL_OP_PARAMS + 7] = 4;
+    filled->op_params[GGML_INTERNAL_OP_PARAMS + 7] = (save ? 4 : 0) + ((late ? 6 : 0) << 16);
 
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, filled);
@@ -489,17 +494,26 @@ static test_result test_swap(ggml_backend_t backend, ggml_backend_dev_t dev, std
     uint8_t * host_data = host.alloc(dev, host_ref.size());
     memcpy(host_data, host_ref.data(), host_ref.size());
 
+    host_memory host_open;
+    auto * n_open = (std::atomic<int32_t> *) host_open.alloc(dev, n*sizeof(int32_t));
+
     std::default_random_engine rng(3);
-    std::vector<int32_t> list(6*n, 0);
+    std::vector<int32_t> list(8*n, 0);
     for (int64_t i = 0; i < n; i++) {
         list[i] = (int32_t) i;
     }
     std::shuffle(list.begin(), list.begin() + n, rng);
     for (int64_t i = 0; i < n; i++) {
         list[n + i] = i % 4 == 3 ? -1 : 1;
-        const int64_t addr[2] = { (intptr_t) (host_data + i*row_size), i % 4 == 1 ? 0 : (intptr_t) (host_data + (n + i)*row_size) };
+        const int64_t addr[2] = { (intptr_t) (host_data + i*row_size), i % 4 == 1 || !save ? 0 : (intptr_t) (host_data + (n + i)*row_size) };
         memcpy((int64_t *) (list.data() + 2*n) + i, &addr[0], sizeof(int64_t));
         memcpy((int64_t *) (list.data() + 4*n) + i, &addr[1], sizeof(int64_t));
+        n_open[i] = late && i % 3 != 0;
+        if (n_open[i] != 0) {
+            const int64_t addr_open = (intptr_t) &n_open[i];
+            memcpy((int64_t *) (list.data() + 6*n) + i, &addr_open, sizeof(int64_t));
+            memset(host_data + i*row_size, 0xff, row_size);
+        }
         if (list[n + i] < 0) {
             continue;
         }
@@ -516,7 +530,19 @@ static test_result test_swap(ggml_backend_t backend, ggml_backend_dev_t dev, std
     GGML_ASSERT(buf);
     set_tensor(dst,   dst_data);
     set_tensor(fills, list);
-    GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+    // host_ref does not change in these rows
+    std::thread writer([&] {
+        for (int64_t i = n - 1; i >= 0; i--) {
+            if (n_open[i] != 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                memcpy(host_data + i*row_size, host_ref.data() + i*row_size, row_size);
+                n_open[i] = 0;
+            }
+        }
+    });
+    const ggml_status status = ggml_backend_graph_compute(backend, gf);
+    writer.join();
+    GGML_ASSERT(status == GGML_STATUS_SUCCESS);
 
     if (!check(err, "rows of the tensor", dst, dst_ref) || !check(err, "list", fills, list)) {
         return TEST_FAIL;
@@ -1281,11 +1307,12 @@ static test_case fill_case(ggml_type type, std::array<int64_t, 3> ne, int dim, i
     } };
 }
 
-static test_case swap_case(ggml_type type, std::array<int64_t, 3> ne, int axis) {
+static test_case swap_case(ggml_type type, std::array<int64_t, 3> ne, int axis, bool save = true, bool late = false) {
     const std::string name = std::string("swap: type=") + ggml_type_name(type) +
-        ", ne=[" + std::to_string(ne[0]) + "," + std::to_string(ne[1]) + "," + std::to_string(ne[2]) + "], axis=" + std::to_string(axis);
+        ", ne=[" + std::to_string(ne[0]) + "," + std::to_string(ne[1]) + "," + std::to_string(ne[2]) + "], axis=" + std::to_string(axis) +
+        ", save=" + std::to_string(save) + ", late=" + std::to_string(late);
     return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
-        return test_swap(backend, dev, err, type, ne, axis);
+        return test_swap(backend, dev, err, type, ne, axis, save, late);
     } };
 }
 
@@ -1345,11 +1372,16 @@ int main(void) {
         swap_case(GGML_TYPE_F32,  { 10, 4, 12 },   -1),
         swap_case(GGML_TYPE_F32,  { 10, 4, 12 },    0),
         swap_case(GGML_TYPE_F32,  { 10, 4, 12 },    1),
-        swap_case(GGML_TYPE_Q4_0, { 192, 6, 9 },    0),
-        swap_case(GGML_TYPE_Q4_0, { 192, 6, 9 },    1),
+        swap_case(GGML_TYPE_Q4_0, { 192, 8, 9 },    0),
+        swap_case(GGML_TYPE_Q4_0, { 192, 8, 9 },    1),
         swap_case(GGML_TYPE_Q2_K, { 512, 70, 16 },  0),
         swap_case(GGML_TYPE_Q2_K, { 1024, 64, 16 }, 0),
         swap_case(GGML_TYPE_Q2_K, { 1024, 64, 16 }, 1),
+        swap_case(GGML_TYPE_F32,  { 10, 4, 12 },   -1, true,  true),
+        swap_case(GGML_TYPE_Q2_K, { 512, 70, 16 },  0, true,  true),
+        swap_case(GGML_TYPE_Q2_K, { 1024, 64, 16 }, 1, true,  true),
+        swap_case(GGML_TYPE_F32,  { 10, 3, 12 },   -1, false, true),
+        swap_case(GGML_TYPE_Q2_K, { 512, 70, 16 },  0, false, true),
 
         cache_case(16,  2, 12, 4, 1),
         cache_case(16,  2, 12, 4, 3),

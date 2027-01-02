@@ -67,6 +67,7 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 
 #define CUDA_CACHE_BLOCK_SIZE 256
 #define CUDA_CACHE_FILL_BLOCKS 2
+#define CUDA_CACHE_SWAP_BLOCKS 4 // the writes to host memory need some more
 #define CUDA_CACHE_FILL_STREAMS 3 // side streams of the copies, the one after them is for the book ops, the last one for the host calls
 #define CUDA_CACHE_MAX_SMEM (32*1024)
 #define CUDA_CACHE_SHARE_MAX_TOKENS 8 // tokens of an assign with a share
@@ -493,9 +494,19 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
         (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4]);
 }
 
+// the host still writes a row of the host memory while the number at ptr, also in host memory, is not 0
+static __device__ void cache_wait(const int64_t ptr) {
+    if (threadIdx.x == 0) {
+        const volatile int32_t * n_open = (const volatile int32_t *) ptr;
+        while (*n_open != 0) {
+        }
+    }
+    __syncthreads();
+}
+
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
 static __global__ void cache_fill(
-        const int32_t * fills_ptr, const int64_t * addr_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size, const int64_t host_stride) {
+        const int32_t * fills_ptr, const int64_t * addr_ptr, const int64_t * wait_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size, const int64_t host_stride) {
     const int32_t * GGML_CUDA_RESTRICT fills = fills_ptr;
     const int64_t * GGML_CUDA_RESTRICT addr  = addr_ptr;
     const char    * GGML_CUDA_RESTRICT host  = host_ptr;
@@ -507,10 +518,15 @@ static __global__ void cache_fill(
     const int64_t i0 = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     const int64_t di = (int64_t) gridDim.x*blockDim.x;
 
-    for (int k = 0; k < n; ++k) {
+    for (int j = 0; j < 2*n; ++j) {
+        const int     k       = j%n;
         const int32_t src_row = fills[n + k];
-        if (src_row < 0) {
+        const bool    late    = wait_ptr != nullptr && wait_ptr[k] != 0;
+        if (src_row < 0 || late != (j >= n)) { // the rows that are there come first
             continue;
+        }
+        if (late) {
+            cache_wait(wait_ptr[k]);
         }
         const char * s = host + (addr != nullptr ? addr[k] : src_row*host_stride);
         char       * d = dst  + fills[k]*row_size;
@@ -547,7 +563,7 @@ static __global__ void cache_fill(
 // the blocks at both ends of a line can have other bytes, T is the largest type that all the lines are aligned to
 template <typename T>
 static __global__ void cache_fill_lines(
-        const int32_t * fills_ptr, const int64_t * addr_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size, const int64_t host_stride,
+        const int32_t * fills_ptr, const int64_t * addr_ptr, const int64_t * wait_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size, const int64_t host_stride,
         const int64_t n_line, const int64_t line_size, const int64_t host_pitch) {
     const int32_t * GGML_CUDA_RESTRICT fills = fills_ptr;
     const int64_t * GGML_CUDA_RESTRICT addr  = addr_ptr;
@@ -566,10 +582,15 @@ static __global__ void cache_fill_lines(
     const int64_t n_col = line_size/block + (sizeof(T) == block ? 0 : 2); // blocks that can overlap a line
     const int64_t n_all = n_line*n_col;
 
-    for (int k = 0; k < n; ++k) {
+    for (int j = 0; j < 2*n; ++j) {
+        const int     k       = j%n;
         const int32_t src_row = fills[n + k];
-        if (src_row < 0) {
+        const bool    late    = wait_ptr != nullptr && wait_ptr[k] != 0;
+        if (src_row < 0 || late != (j >= n)) { // the rows that are there come first
             continue;
+        }
+        if (late) {
+            cache_wait(wait_ptr[k]);
         }
         const char * s = host + (addr != nullptr ? addr[k] : src_row*host_stride);
         char       * d = dst  + fills[k]*row_size;
@@ -609,57 +630,99 @@ static __global__ void cache_fill_lines(
     }
 }
 
-// the other way round, for the rows that are copied over after that: the old content of a row goes to host memory, where out is not 0
-// the lines are as above. Blocks of 16 bytes that are whole are written at once, and nothing but the lines is written
+// the same, and the old content of a row goes to host memory, where out is not 0: to the same place in a copy of the row that is as aligned as the new one
+// the bus carries both directions at once. While a new row is still being read, its old content goes out
 template <typename T>
-static __global__ void cache_save_lines(
-        const int32_t * fills_ptr, const int64_t * out_ptr, char * host_ptr, const char * src_ptr, const int n, const int64_t row_size,
-        const int64_t n_line, const int64_t line_size, const int64_t host_pitch) {
+static __global__ void cache_swap_lines(
+        const int32_t * fills_ptr, const int64_t * addr_ptr, const int64_t * out_ptr, const int64_t * wait_ptr, char * host_ptr, char * dst_ptr, const int n, const int64_t row_size,
+        const int n_line, const int line_size, const int64_t host_pitch) {
     const int32_t * GGML_CUDA_RESTRICT fills = fills_ptr;
+    const int64_t * GGML_CUDA_RESTRICT addr  = addr_ptr;
     const int64_t * GGML_CUDA_RESTRICT out   = out_ptr;
-    const char    * GGML_CUDA_RESTRICT src   = src_ptr;
 
     ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
 
-    const int64_t i0 = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
-    const int64_t di = (int64_t) gridDim.x*blockDim.x;
+    const uint32_t i0 = blockIdx.x*blockDim.x + threadIdx.x;
+    const uint32_t di = gridDim.x*blockDim.x;
 
     constexpr int block  = sizeof(int4);
     constexpr int n_elem = block/sizeof(T);
+    constexpr int n_load = 4; // in flight
 
-    const int64_t n_col = line_size/block + (sizeof(T) == block ? 0 : 2); // blocks that can overlap a line
-    const int64_t n_all = n_line*n_col;
+    const uint32_t n_col = line_size/block + (sizeof(T) == block ? 0 : 2); // blocks that can overlap a line
+    const uint32_t n_all = n_line*n_col;
 
-    for (int k = 0; k < n; ++k) {
-        if (fills[n + k] < 0 || out[k] == 0) {
+    for (int j = 0; j < 2*n; ++j) {
+        const int k = j%n;
+        if (fills[n + k] < 0) {
             continue;
         }
-        char       * d = host_ptr + out[k];
-        const char * s = src + fills[k]*row_size;
+        const bool   late   = wait_ptr != nullptr && wait_ptr[k] != 0;
+        const bool   do_in  = late == (j >= n);
+        const bool   do_out = j < n && out[k] != 0;
+        if (!do_in && !do_out) {
+            continue;
+        }
+        if (do_in && late) {
+            cache_wait(wait_ptr[k]);
+        }
+        const char * s = host_ptr + addr[k];
+        char       * o = host_ptr + out[k];
+        char       * d = dst_ptr + fills[k]*row_size;
 
-        for (int64_t i = i0; i < n_all; i += di) {
-            const uintptr_t line   = (uintptr_t) (d + i/n_col*host_pitch);
-            const uintptr_t addr   = (line & ~(uintptr_t) (block - 1)) + i%n_col*block;
-            const int64_t   offs   = (int64_t) (addr - line); // of the block in its line, can be negative
-            const char    * s_line = s + i/n_col*line_size;
-            if (offs >= line_size) {
-                continue;
-            }
-            if (offs >= 0 && offs + block <= line_size) {
-                int4 v;
-                #pragma unroll
-                for (int e = 0; e < n_elem; ++e) {
-                    ((T *) &v)[e] = ((const T *) (s_line + offs))[e];
+        for (uint32_t i = i0; i < n_all; i += n_load*di) {
+            int4     v_new[n_load];
+            int4     v_old[n_load];
+            int      offs [n_load]; // of the block in its line, can be negative
+            uint32_t line [n_load];
+            #pragma unroll
+            for (int u = 0; u < n_load; ++u) {
+                const uint32_t iu = i + u*di;
+                offs[u] = line_size;
+                if (iu < n_all) {
+                    line[u] = iu/n_col;
+                    const char * s_line = s + line[u]*host_pitch;
+                    const char * d_line = d + (int64_t) line[u]*line_size;
+                    offs[u] = (int) (iu - line[u]*n_col)*block - (int) ((uintptr_t) s_line & (block - 1));
+                    if (offs[u] >= line_size) {
+                        continue;
+                    }
+                    if (do_in) {
+                        v_new[u] = *(const int4 *) (s_line + offs[u]);
+                    }
+                    #pragma unroll
+                    for (int e = 0; e < n_elem; ++e) {
+                        const int b = offs[u] + e*(int) sizeof(T);
+                        if (do_out && b >= 0 && b < line_size) {
+                            ((T *) &v_old[u])[e] = *(const T *) (d_line + b);
+                        }
+                    }
                 }
-                *(int4 *) addr = v;
-                continue;
             }
             #pragma unroll
-            for (int e = 0; e < n_elem; ++e) {
-                const int64_t o = offs + e*(int) sizeof(T);
-                if (o >= 0 && o < line_size) {
-                    *(T *) (line + o) = *(const T *) (s_line + o);
+            for (int u = 0; u < n_load; ++u) {
+                if (offs[u] >= line_size) {
+                    continue;
+                }
+                char     * d_line = d + (int64_t) line[u]*line_size;
+                char     * o_line = o + line[u]*host_pitch;
+                const bool whole  = offs[u] >= 0 && offs[u] + block <= line_size; // else other bytes of the host memory are in the block
+                if (do_out && whole) {
+                    *(int4 *) (o_line + offs[u]) = v_old[u];
+                }
+                #pragma unroll
+                for (int e = 0; e < n_elem; ++e) {
+                    const int b = offs[u] + e*(int) sizeof(T);
+                    if (b < 0 || b >= line_size) {
+                        continue;
+                    }
+                    if (do_out && !whole) {
+                        *(T *) (o_line + b) = ((const T *) &v_old[u])[e];
+                    }
+                    if (do_in) {
+                        *(T *) (d_line + b) = ((const T *) &v_new[u])[e];
+                    }
                 }
             }
         }
@@ -675,8 +738,9 @@ static __global__ void cache_save_lines(
 //         if not 0, the row of fills from which on it has n addresses of the rows in host memory (int64), to which that of the host memory
 //         is added: the rows are not next to each other, and the row of the host memory above only tells if there is a copy
 //         if not 0, the number of lines of a row, if they are longer than a slice of dimension 1
-//         if not 0, the row of fills from which on it has n addresses in host memory (int64), 0 for none, to which that of the host memory is added:
-//         the row of the tensor is copied there before it is overwritten, in the same layout
+//         two more rows of fills, as x + (y << 16), each 0 if not used. From x on it has n addresses in host memory (int64), 0 for none,
+//         to which that of the host memory is added: the row of the tensor is copied there before it is overwritten, in the same layout.
+//         From y on it has n addresses in host memory (int64), 0 for none, of a number (int32) that is 0 once the row is there: the copy waits for that
 // the result is fills, in place: a node that reads the copied rows takes their rows from the result, so that it follows the copy
 static const char * ggml_cuda_internal_cache_fill_host(const ggml_tensor * op) {
     int64_t addr;
@@ -700,7 +764,7 @@ static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
     const int32_t       dim   = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
 
     if (fills == nullptr || fills->type != GGML_TYPE_I32 || !ggml_is_contiguous(fills) || fills->ne[1] < 2 || fills->ne[1] < op->op_params[GGML_INTERNAL_OP_PARAMS + 5] + 2 ||
-            fills->ne[1] < op->op_params[GGML_INTERNAL_OP_PARAMS + 7] + 2 ||
+            fills->ne[1] < (op->op_params[GGML_INTERNAL_OP_PARAMS + 7] & 0xffff) + 2 || fills->ne[1] < (op->op_params[GGML_INTERNAL_OP_PARAMS + 7] >> 16) + 2 ||
             rows == nullptr || dim < 0 || dim >= GGML_MAX_DIMS || !ggml_is_contiguous(rows)) {
         return false;
     }
@@ -788,11 +852,16 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     const int64_t   row_size    = rows->nb[dim];
     const int64_t   host_stride = dst->op_params[GGML_INTERNAL_OP_PARAMS + 3] != 0 ? dst->op_params[GGML_INTERNAL_OP_PARAMS + 3] : row_size;
     const int64_t   host_pitch  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 4];
-    const int32_t   plane_out   = dst->op_params[GGML_INTERNAL_OP_PARAMS + 7];
-    const int64_t * addr_out    = plane_out == 0 ? nullptr : (const int64_t *) ((const char *) dst->data + plane_out*dst->nb[1]);
-    GGML_ASSERT((uintptr_t) addr_out % sizeof(int64_t) == 0);
+    // with addresses, n of them from a row of fills on
+    auto plane_ptr = [&](int32_t i) {
+        const int64_t * res = i == 0 ? nullptr : (const int64_t *) ((const char *) dst->data + i*dst->nb[1]);
+        GGML_ASSERT((uintptr_t) res % sizeof(int64_t) == 0);
+        return res;
+    };
+    const int64_t * addr_out  = plane_ptr(dst->op_params[GGML_INTERNAL_OP_PARAMS + 7] & 0xffff);
+    const int64_t * addr_wait = plane_ptr(dst->op_params[GGML_INTERNAL_OP_PARAMS + 7] >> 16);
     if (host_pitch == 0 && addr_out == nullptr) {
-        ggml_cuda_kernel_launch(cache_fill, launch_params, fills, addr, host, out, n, row_size, host_stride);
+        ggml_cuda_kernel_launch(cache_fill, launch_params, fills, addr, addr_wait, host, out, n, row_size, host_stride);
         return;
     }
 
@@ -804,13 +873,12 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     auto launch = [&](auto type) {
         using T = decltype(type);
         if (addr_out != nullptr) {
-            ggml_cuda_kernel_launch(cache_save_lines<T>, launch_params, fills, addr_out, const_cast<char *>(host), (const char *) out, n, row_size, n_line, line_size, host_pitch);
-        }
-        if (host_pitch == 0) {
-            ggml_cuda_kernel_launch(cache_fill, launch_params, fills, addr, host, out, n, row_size, host_stride);
+            GGML_ASSERT(addr != nullptr && host_stride % sizeof(int4) == 0); // else the two copies of a row are not equally aligned
+            const ggml_cuda_kernel_launch_params launch_swap(dim3(CUDA_CACHE_SWAP_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+            ggml_cuda_kernel_launch(cache_swap_lines<T>, launch_swap, fills, addr, addr_out, addr_wait, const_cast<char *>(host), out, n, row_size, (int) n_line, (int) line_size, host_pitch);
             return;
         }
-        ggml_cuda_kernel_launch(cache_fill_lines<T>, launch_params, fills, addr, host, out, n, row_size, host_stride, n_line, line_size, host_pitch);
+        ggml_cuda_kernel_launch(cache_fill_lines<T>, launch_params, fills, addr, addr_wait, host, out, n, row_size, host_stride, n_line, line_size, host_pitch);
     };
     if (align % 16 == 0) {
         launch(int4{});
