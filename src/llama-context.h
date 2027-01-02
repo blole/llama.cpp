@@ -507,12 +507,18 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
-    // Leapfrog (LLAMA_LEAPFROG=1, only split mode tensor): two ubatches of a prompt at once, the devices compute one
-    // while they exchange the results of the other. The first one is allocated in a scheduler of its own.
+    // Leapfrog (only split mode tensor): two ubatches at once, the devices compute one while they exchange the results of the other.
+    // Either two of a prompt (LLAMA_LEAPFROG=1), or the two halves of a batch in which several chats are written (LLAMA_LEAPFROG_CHATS=1).
+    // The first one is allocated in a scheduler of its own.
     ggml_backend_t                      leapfrog = nullptr; // the meta backend, if it is on
     ggml_backend_sched_ptr              sched_leapfrog;
     size_t                              sched_leapfrog_max_nodes = 0;
     std::array<llm_graph_result_ptr, 2> gf_res_leapfrog;
+    llm_graph_result *                  gf_res_leapfrog_active = nullptr;
+    bool                                leapfrog_prompts = false;
+    bool                                leapfrog_chats   = false;
+    bool                                leapfrog_second  = false; // the ubatch that is computed is the second one of a pair
+    bool                                leapfrog_reusable = false; // the tensors of both are still there after it
 
     void leapfrog_reserve(size_t max_nodes, const llama_memory_context_i * mctx);
     void leapfrog_swap(); // sched and gf_res_prev with the ones of the first ubatch

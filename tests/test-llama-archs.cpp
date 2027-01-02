@@ -1337,6 +1337,74 @@ static double check_leapfrog(llama_model * model, const std::vector<llama_token>
     return nmse(logits[0], logits[1]);
 }
 
+// Writing two halves of the chats at once must give what the two halves give one after the other.
+// Returns the NMSE, or infinity if something failed.
+static double check_leapfrog_chats(llama_model * model, const std::vector<llama_token> & tokens) {
+    const char * env = getenv("LLAMA_LEAPFROG_CHATS");
+    const std::string env_old = env ? env : "";
+
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_chats = 4;
+    const uint32_t n_steps = 6;
+    const uint32_t n_past  = tokens.size()/8; // all chats share the n_ctx of one
+    GGML_ASSERT(n_past + n_steps <= tokens.size());
+
+    std::vector<float> logits[2];
+    for (int i = 0; i < 2; i++) {
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx           = 0;
+        ctx_params.n_threads       = 4;
+        ctx_params.n_threads_batch = 4;
+        ctx_params.n_ubatch        = 64;
+        ctx_params.n_seq_max       = n_chats;
+        ctx_params.kv_unified      = true;
+        set_env("LLAMA_LEAPFROG_CHATS", i == 0 ? "0" : "1");
+        llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+        set_env("LLAMA_LEAPFROG_CHATS", env_old);
+        if (!lctx) {
+            return INFINITY;
+        }
+
+        // the chats have different tokens, so that mixing them up shows
+        const auto token = [&](uint32_t c, uint32_t pos) { return tokens[(pos + c*7) % tokens.size()]; };
+
+        common_batch batch(lctx.get());
+        for (uint32_t c = 0; c < n_chats; c++) {
+            batch.clear();
+            for (uint32_t pos = 0; pos < n_past; pos++) {
+                batch.add(token(c, pos), pos, c, pos + 1 == n_past);
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return INFINITY;
+            }
+        }
+        for (uint32_t step = 0; step < n_steps; step++) {
+            // the last step leaves out a chat, so its graphs are not the ones of the step before
+            const uint32_t n_now  = step + 1 == n_steps ? n_chats - 1 : n_chats;
+            const uint32_t n_half = (n_now + 1)/2;
+            const uint32_t n_max  = i == 0 ? n_half : n_now;
+            for (uint32_t c0 = 0; c0 < n_now; c0 += n_max) {
+                const uint32_t n = std::min(n_max, n_now - c0);
+                batch.clear();
+                for (uint32_t c = c0; c < c0 + n; c++) {
+                    batch.add(token(c, n_past + step), n_past + step, c, true);
+                }
+                if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                    return INFINITY;
+                }
+                for (uint32_t j = 0; j < n; j++) {
+                    const float * logits_ith = llama_get_logits_ith(lctx.get(), j);
+                    if (logits_ith == nullptr) {
+                        return INFINITY;
+                    }
+                    logits[i].insert(logits[i].end(), logits_ith, logits_ith + n_vocab);
+                }
+            }
+        }
+    }
+    return nmse(logits[0], logits[1]);
+}
+
 // Two chats in streams that are not neighbours share their batches through views with a stride,
 // which must not change the results. Returns the NMSE, or infinity if something failed.
 static double check_spaced_streams(llama_model * model, const std::vector<llama_token> & tokens) {
@@ -2041,6 +2109,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             if (moe) {
                                 nmse_leapfrog = std::max(nmse_leapfrog, check_leapfrog(model_and_ctx_dev.first.get(), tokens, /*sync_experts =*/ true));
                             }
+                            nmse_leapfrog = std::max(nmse_leapfrog, check_leapfrog_chats(model_and_ctx_dev.first.get(), tokens));
                             LOG_INF("%s: leapfrog: NMSE = %.2e\n", __func__, nmse_leapfrog);
                             if (!(nmse_leapfrog <= 1e-8)) {
                                 if (test_ok) {
