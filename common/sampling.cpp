@@ -125,7 +125,7 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
-    // k of the chain's top-k when every sampler before it is a no-op, else 0
+    // how many of the largest logits the chain's top-k can choose from, 0 if it needs all of them
     int32_t k_first = 0;
 
     void reset() {
@@ -155,6 +155,11 @@ struct common_sampler {
             const uint32_t sampled_logits_count = llama_get_sampled_logits_count_ith(ctx, idx);
             cur.resize(sampled_logits_count);
             for (uint32_t i = 0; i < sampled_logits_count; i++) {
+                cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
+            }
+        } else if (const int32_t n_top = llama_get_logits_top_k_ith(ctx, idx, top_k, &sampled_ids, &sampled_logits); n_top > 0) {
+            cur.resize(n_top);
+            for (int32_t i = 0; i < n_top; i++) {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
         } else {
@@ -226,6 +231,8 @@ struct common_sampler * common_sampler_init(
 
     std::vector<llama_sampler *> samplers;
     llama_sampler * smpl_top_k = nullptr;
+    llama_sampler * smpl_bias  = nullptr; // only if it raises no logit
+    int32_t         n_bias     = 0;
 
     const std::string & grammar_str = common_grammar_value(params.grammar);
     if (grammar_str.compare(0, 11, "%llguidance") == 0) {
@@ -353,6 +360,11 @@ struct common_sampler * common_sampler_init(
 
         if (!merged.empty()) {
             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
+
+            if (std::all_of(merged.begin(), merged.end(), [](const llama_logit_bias & lb) { return lb.bias <= 0.0f; })) {
+                smpl_bias = samplers.back();
+                n_bias    = merged.size();
+            }
         }
     }
 
@@ -452,8 +464,12 @@ struct common_sampler * common_sampler_init(
     if (smpl_top_k && params.top_k > 0 && !params.backend_sampling) {
         for (const auto * smpl : samplers) {
             if (smpl == smpl_top_k) {
-                k_first = params.top_k;
+                k_first = params.top_k <= INT32_MAX - n_bias ? params.top_k + n_bias : 0;
                 break;
+            }
+            // the largest logits after it are among the k + n_bias largest ones before it
+            if (smpl == smpl_bias) {
+                continue;
             }
             if (llama_sampler_name(smpl)[0] != '?') {
                 break;

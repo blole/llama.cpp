@@ -86,6 +86,8 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
 
+    int32_t get_logits_top_k_ith(int32_t i, int32_t k, const llama_token ** ids, const float ** vals);
+
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
@@ -266,6 +268,9 @@ private:
 
     void output_reorder();
 
+    // copy the logits of the last decode from the devices, if that is not done yet
+    void fetch_logits();
+
     // copy t_embd_span rows to embd_span, see llama_ubatch_get_spans()
     void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span);
 
@@ -384,6 +389,17 @@ private:
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+
+    // the logits of the last decode while they are only on the devices, nullptr once they are in the buffer above
+    ggml_tensor  * t_logits_dev       = nullptr;
+    ggml_backend_t backend_logits_dev = nullptr;
+
+    // the k largest logits of every output row, k == 0 if not there
+    struct {
+        int32_t k = 0;
+        std::vector<llama_token> ids;
+        std::vector<float>       vals;
+    } top_logits;
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE

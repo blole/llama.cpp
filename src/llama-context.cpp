@@ -1207,6 +1207,8 @@ void llama_context::sched_reserve() {
 
     sched_need_reserve = false;
 
+    fetch_logits();
+
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
@@ -1653,8 +1655,44 @@ enum llama_pooling_type llama_context::pooling_type() const {
     return cparams.pooling_type;
 }
 
+void llama_context::fetch_logits() {
+    if (t_logits_dev == nullptr) {
+        return;
+    }
+    // some models compute the logits of all tokens, so the tensor can be larger than the buffer
+    const size_t size = (size_t) n_outputs*model.vocab.n_tokens()*sizeof(float);
+    GGML_ASSERT(size <= logits.size*sizeof(float));
+    ggml_backend_tensor_get_async(backend_logits_dev, t_logits_dev, logits.data, 0, size);
+    ggml_backend_synchronize(backend_logits_dev);
+    t_logits_dev = nullptr;
+}
+
+int32_t llama_context::get_logits_top_k_ith(int32_t i, int32_t k, const llama_token ** ids, const float ** vals) {
+    // with swapped rows all logits are copied anyway
+    if (k < 1 || t_logits_dev == nullptr || !output_swaps.empty() || (i >= 0 && (size_t) i >= output_ids.size())) {
+        return 0;
+    }
+    const int64_t j = i < 0 ? n_outputs + i : output_ids[i];
+    if (j < 0 || j >= n_outputs) {
+        return 0;
+    }
+    if (top_logits.k < k) {
+        top_logits.ids .resize((size_t) k*n_outputs);
+        top_logits.vals.resize((size_t) k*n_outputs);
+        top_logits.k = 0;
+        if (!ggml_backend_meta_get_top_k(backend_logits_dev, t_logits_dev, n_outputs, k, top_logits.ids.data(), top_logits.vals.data())) {
+            return 0;
+        }
+        top_logits.k = k;
+    }
+    *ids  = top_logits.ids .data() + j*top_logits.k;
+    *vals = top_logits.vals.data() + j*top_logits.k;
+    return k;
+}
+
 float * llama_context::get_logits() {
     output_reorder();
+    fetch_logits();
 
     return logits.data;
 }
@@ -1690,6 +1728,7 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 
 float * llama_context::get_logits_ith(int32_t i) {
     output_reorder();
+    fetch_logits();
 
     try {
         if (logits.data == nullptr) {
@@ -2827,6 +2866,9 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         t_compute_start_us = ggml_time_us();
     }
 
+    t_logits_dev = nullptr;
+    top_logits.k = 0;
+
     sched_reserve();
 
     n_queued_tokens += n_tokens;
@@ -3174,6 +3216,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    t_logits_dev = nullptr;
+    top_logits.k = 0;
+
     sched_reserve();
 
     bool did_optimize = false;
@@ -3382,7 +3427,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                // in split mode tensor most callers need only the largest logits, which are faster to get, see llama_get_logits_top_k_ith()
+                // not with other contexts in the same compute buffers, which can overwrite the logits before they are copied
+                if (ggml_backend_is_meta(backend_res) && n_outputs == n_outputs_all && n_tokens_prev + ubatch.n_tokens == n_tokens_all &&
+                        ctx_parent == nullptr && ctx_children.empty()) {
+                    t_logits_dev       = t_logits;
+                    backend_logits_dev = backend_res;
+                } else {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                }
             }
         }
 
@@ -3786,6 +3839,10 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 }
 
 void llama_context::output_reorder() {
+    if (!output_swaps.empty()) {
+        fetch_logits();
+    }
+
     const uint64_t n_vocab     = model.vocab.n_tokens();
     const uint64_t n_embd      = model.hparams.n_embd;
     const uint64_t n_embd_out  = model.hparams.n_embd_out();
@@ -5808,6 +5865,12 @@ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
     }
 
     return res;
+}
+
+int32_t llama_get_logits_top_k_ith(llama_context * ctx, int32_t i, int32_t k, const llama_token ** ids, const float ** logits) {
+    ctx->synchronize();
+
+    return ctx->get_logits_top_k_ith(i, k, ids, logits);
 }
 
 float * llama_get_embeddings(llama_context * ctx) {
