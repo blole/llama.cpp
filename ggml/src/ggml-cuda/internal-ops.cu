@@ -504,6 +504,16 @@ static __device__ void cache_wait(const int64_t ptr) {
     __syncthreads();
 }
 
+// late: after cache_wait(). The start of the row can share a cache line with the row before it, which was loaded before this one was there
+static __device__ __forceinline__ int4 cache_load(const int4 * ptr, const bool late) {
+    if (!late) {
+        return *ptr;
+    }
+    int4 res;
+    asm volatile("ld.volatile.global.v4.s32 {%0, %1, %2, %3}, [%4];" : "=r"(res.x), "=r"(res.y), "=r"(res.z), "=r"(res.w) : "l"(ptr));
+    return res;
+}
+
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
 static __global__ void cache_fill(
         const int32_t * fills_ptr, const int64_t * addr_ptr, const int64_t * wait_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size, const int64_t host_stride) {
@@ -539,21 +549,21 @@ static __global__ void cache_fill(
             int64_t i = i0;
             // several loads in flight
             for (; i + 3*di < n_vec; i += 4*di) {
-                const int4 a0 = s4[i + 0*di];
-                const int4 a1 = s4[i + 1*di];
-                const int4 a2 = s4[i + 2*di];
-                const int4 a3 = s4[i + 3*di];
+                const int4 a0 = cache_load(s4 + i + 0*di, late);
+                const int4 a1 = cache_load(s4 + i + 1*di, late);
+                const int4 a2 = cache_load(s4 + i + 2*di, late);
+                const int4 a3 = cache_load(s4 + i + 3*di, late);
                 d4[i + 0*di] = a0;
                 d4[i + 1*di] = a1;
                 d4[i + 2*di] = a2;
                 d4[i + 3*di] = a3;
             }
             for (; i < n_vec; i += di) {
-                d4[i] = s4[i];
+                d4[i] = cache_load(s4 + i, late);
             }
         }
         for (int64_t i = 16*n_vec + i0; i < row_size; i += di) {
-            d[i] = s[i];
+            d[i] = *(const volatile char *) (s + i);
         }
     }
 }
@@ -608,7 +618,7 @@ static __global__ void cache_fill_lines(
                     const uintptr_t addr = (line & ~(uintptr_t) (block - 1)) + iu%n_col*block;
                     offs[u] = (int64_t) (addr - line);
                     if (offs[u] < line_size) {
-                        v[u] = *(const int4 *) addr;
+                        v[u] = cache_load((const int4 *) addr, late);
                     }
                 }
             }
@@ -689,7 +699,7 @@ static __global__ void cache_swap_lines(
                         continue;
                     }
                     if (do_in) {
-                        v_new[u] = *(const int4 *) (s_line + offs[u]);
+                        v_new[u] = cache_load((const int4 *) (s_line + offs[u]), late);
                     }
                     #pragma unroll
                     for (int e = 0; e < n_elem; ++e) {
