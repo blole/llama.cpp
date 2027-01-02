@@ -1963,6 +1963,7 @@ private:
             if (parts != nullptr) {
                 parts->push_back({ offset, tasks[slot].count, type, token });
             }
+            t_launched[slot] = now_us();
             n_launched.store(token, std::memory_order_release);
         }
         return !failed;
@@ -1990,6 +1991,22 @@ private:
     task_t                    tasks[N_SLOTS] = {};
     int64_t                   n_queued = 0;
     std::atomic<int>          n_launched = 0;
+
+    // GGML_RPC_HUB_PROF=<file>: when each reduction was launched, contributed by the first and the last device here, sent,
+    // received and handed out, in us, written out once it is quiet. Measuring only.
+    double t_launched[N_SLOTS] = {};
+    struct prof_t { int token; int count; double t[6]; };
+    static double now_us() {
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    bool any_arrived(int token) const {
+        for (int i = 0; i < hub->n_devices; i++) {
+            if (hub->arrival[ggml_backend_hub_signal(hub, token % N_SLOTS, i, 0)] == token) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     static void relax() {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -2147,12 +2164,22 @@ private:
 
         const bool stream = peer->can_stream();
 
+        const char * prof_path = std::getenv("GGML_RPC_HUB_PROF");
+        std::vector<prof_t> prof;
+        prof_t cur[N_SLOTS] = {};
+        int first_seen = 0;
+
         using clock = std::chrono::steady_clock;
         auto last  = clock::now();
         int  spins = 0;
         while (true) {
             const int launched = n_launched.load(std::memory_order_acquire);
             bool moved = false;
+
+            if (prof_path && first_seen - added < 0 && added - launched <= 0 && any_arrived(added)) {
+                cur[added % N_SLOTS].t[1] = now_us();
+                first_seen = added;
+            }
 
             bool can_send = !failed && sent - added < 0;
             bool can_recv = !failed && received - launched <= 0 && received - finished < WINDOW;
@@ -2173,6 +2200,7 @@ private:
                 at_sent += n > 0 ? n : 0;
                 if (at_sent == size) {
                     at_sent = 0;
+                    cur[sent % N_SLOTS].t[3] = now_us();
                     sent++;
                 }
             }
@@ -2185,6 +2213,7 @@ private:
                 at_received += n > 0 ? n : 0;
                 if (at_received == size) {
                     at_received = 0;
+                    cur[received % N_SLOTS].t[4] = now_us();
                     received++;
                 }
             }
@@ -2195,6 +2224,10 @@ private:
             if (can_add && (at_added > 0 || arrived(added))) {
                 const task_t & task = tasks[added % N_SLOTS];
                 const wire_t   dev  = device_wire(task.wire);
+                if (at_added == 0) {
+                    cur[added % N_SLOTS].t[0] = t_launched[added % N_SLOTS];
+                    cur[added % N_SLOTS].t[2] = now_us();
+                }
                 const int      end  = failed ? task.count : std::min(at_added + STEP, task.count);
                 for (int i0 = at_added; i0 < end && !failed; i0 += PIECE) {
                     const int m = std::min(PIECE, end - i0);
@@ -2228,6 +2261,13 @@ private:
                     at_finished = 0;
                     std::atomic_thread_fence(std::memory_order_release);
                     hub->ready[finished % N_SLOTS*GGML_BACKEND_HUB_STRIDE] = finished;
+                    if (prof_path && prof.size() < 400000) {
+                        prof_t & p = cur[finished % N_SLOTS];
+                        p.token = finished;
+                        p.count = task.count;
+                        p.t[5]  = now_us();
+                        prof.push_back(p);
+                    }
                     finished++;
                 }
                 moved = true;
@@ -2243,6 +2283,15 @@ private:
                 const bool busy = finished - launched <= 0;
                 if (!busy && stop) {
                     return;
+                }
+                if (!busy && !prof.empty() && idle > std::chrono::milliseconds(700)) {
+                    if (FILE * f = std::fopen(prof_path, "a")) {
+                        for (const prof_t & p : prof) {
+                            std::fprintf(f, "%d %d %.1f %.1f %.1f %.1f %.1f %.1f\n", p.token, p.count, p.t[0], p.t[1], p.t[2], p.t[3], p.t[4], p.t[5]);
+                        }
+                        std::fclose(f);
+                    }
+                    prof.clear();
                 }
                 // while many numbers travel, a thread that spins only gets less of a busy CPU for the arithmetic
                 if (idle > (busy && tasks[finished % N_SLOTS].count >= N_SMALL ? std::chrono::microseconds(20) : RPC_BUSY_SPIN_IDLE_TIME)) {
